@@ -96,6 +96,7 @@ accounts are listed by numeric GitHub ID in `recipient_account_ids` in
 | Account ID | Account |
 | --- | --- |
 | 43838376 | [@Shirofune-Security](https://github.com/Shirofune-Security) |
+| 71482215 | [@YamatoSecurity](https://github.com/YamatoSecurity) |
 
 The exemption covers only the listed account itself, whether it opened the PR,
 authored a commit or is a co-author. Every other author in the same PR still

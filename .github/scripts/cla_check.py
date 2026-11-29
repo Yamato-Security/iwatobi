@@ -285,7 +285,7 @@ def notice(result, version, document_url, repo):
              "After registration, later PRs can reuse it; this PR does not need reopening. "
              "Use the private signing process if identifying information must stay private.\n\n"
              "[Verified signer registry](https://github.com/" + repo + "/blob/main/.github/cla/signatures.json). "
-             "This checks recorded acceptance; maintainers still review ownership, employer authority, and third-party licenses.\n\nby codex")
+             "This checks recorded acceptance; maintainers still review ownership, employer authority, and third-party licenses.")
     return text
 
 

@@ -170,11 +170,15 @@ def required_accounts(opener, commits, aliases, ignored_coauthors, ignored_coaut
     return accounts, sorted(set(unresolved))
 
 
-def assess(opener, commits, registry, ignored_coauthors, ignored_coauthor_ids=frozenset()):
+def assess(opener, commits, registry, ignored_coauthors, ignored_coauthor_ids=frozenset(),
+           recipients=frozenset()):
     approved, aliases = registry
     required, unresolved = required_accounts(opener, commits, aliases, ignored_coauthors,
                                              ignored_coauthor_ids)
-    missing = {user_id: login for user_id, login in required.items() if user_id not in approved}
+    # The CLA's recipients receive the license, so their own listed accounts have
+    # nothing to sign. Everybody else in the PR still needs a record.
+    missing = {user_id: login for user_id, login in required.items()
+               if user_id not in approved and user_id not in recipients}
     return {"ok": not missing and not unresolved, "missing": missing,
             "unresolved": unresolved, "required": required}
 
@@ -301,9 +305,10 @@ def check_pr(api, repo, number, registry, policy, version, document_url):
         commits = list(api.commits(repo, number))
         if not commits or len(commits) != pr.get("commits") or len({c["oid"] for c in commits}) != len(commits):
             raise GateError("Incomplete or changing PR commit list; recheck required")
+        recipients = set(policy.get("recipient_account_ids", []))
         result = assess(pr["user"], commits, registry,
                         set(policy["ignored_coauthor_emails"]),
-                        set(policy.get("ignored_coauthor_account_ids", [])))
+                        set(policy.get("ignored_coauthor_account_ids", [])), recipients)
         # Commit statuses are shared by PRs with the same head SHA. Do not let
         # a signed opener's PR silently give an unsigned duplicate PR a green.
         for other in api.pages(f"/repos/{repo}/pulls?state=open"):
@@ -312,7 +317,7 @@ def check_pr(api, repo, number, registry, policy, version, document_url):
                 if not positive_id(actor.get("id")):
                     raise GateError("Unidentified PR opener for a shared head")
                 result["required"][actor["id"]] = actor.get("login", str(actor["id"]))
-                if actor["id"] not in registry[0]:
+                if actor["id"] not in registry[0] and actor["id"] not in recipients:
                     result["missing"][actor["id"]] = actor.get("login", str(actor["id"]))
         result["ok"] = not result["missing"] and not result["unresolved"]
     except GateError:
@@ -376,6 +381,9 @@ def main():
         ignored_ids = policy.get("ignored_coauthor_account_ids", [])
         if not isinstance(ignored_ids, list) or not all(positive_id(x) for x in ignored_ids):
             raise GateError("Ignored co-author accounts must be numeric GitHub account IDs")
+        recipient_ids = policy.get("recipient_account_ids", [])
+        if not isinstance(recipient_ids, list) or not all(positive_id(x) for x in recipient_ids):
+            raise GateError("Recipient accounts must be numeric GitHub account IDs")
         raw_registry = json.loads((ROOT / ".github/cla/signatures.json").read_text())
         registry = read_registry(raw_registry, version, digest)
     except (GateError, OSError, ValueError, TypeError, AttributeError) as error:

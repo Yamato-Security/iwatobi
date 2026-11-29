@@ -5,7 +5,8 @@ It checks the PR opener, commit authors, and co-authors against
 [signatures.json](signatures.json) for the **exact version and SHA-256 of
 [CLA.md](../../CLA.md)**. First-time contributors need a verified record; later
 PRs can reuse it. Collaborators, maintainers, and bot accounts are not silently
-exempted.
+exempted. The only exemption is the CLA recipients' own accounts listed in
+[policy.json](policy.json) (see [Recipient accounts](#recipient-accounts)).
 
 ## Where to see who signed
 
@@ -84,13 +85,34 @@ active registry through maintainer review and preserve the audit history and
 legal records. This changes what the bot trusts; it does not purport to revoke
 an otherwise valid, irrevocable license grant.
 
+## Recipient accounts
+
+The CLA grants its license to its two Recipients, Zachary Mathis and Shirofune
+Security Co., Ltd. A Recipient doesn't need to license its own work to itself,
+so an account that belongs to a Recipient needs no registry record. These
+accounts are listed by numeric GitHub ID in `recipient_account_ids` in
+[policy.json](policy.json):
+
+| Account ID | Account |
+| --- | --- |
+| 43838376 | [@Shirofune-Security](https://github.com/Shirofune-Security) |
+| 71482215 | [@YamatoSecurity](https://github.com/YamatoSecurity) |
+
+The exemption covers only the listed account itself, whether it opened the PR,
+authored a commit or is a co-author. Every other author in the same PR still
+needs their own record, and unlinked authors still fail the check. Add an
+account only if it belongs to a Recipient, and only through a reviewed PR to the
+default branch. Like the registry, the list is read from the default branch, so
+a PR cannot add its own author.
+
 ## Enable actual merge enforcement (repository admin)
 
 Adding a workflow alone does **not** prevent merges. An administrator must:
 
 1. Merge this setup PR. Review and register the initial maintainer acceptance(s)
    before enabling the required check, so the first registry PR is not blocked
-   by an empty registry. Do not fabricate signatures or auto-approve owners.
+   by an empty registry. Do not fabricate signatures. Only a Recipient's own
+   account goes in `recipient_account_ids`; other owners and maintainers sign.
 2. Open **Actions → CLA → Run workflow** on the default branch. Leave the PR
    number empty to check every existing PR. It is normal for unregistered
    accounts to receive a failing status until verified records are added.

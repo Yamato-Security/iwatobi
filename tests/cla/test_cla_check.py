@@ -26,7 +26,7 @@ cla = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cla)
 VERSION, DIGEST = cla.document_identity(ROOT)
 POLICY = {"status_context": "cla/required", "ignored_coauthor_emails": ["noreply@anthropic.com"],
-          "ignored_coauthor_account_ids": [81847]}
+          "ignored_coauthor_account_ids": [81847], "recipient_account_ids": [30]}
 
 
 def actor(user_id=10, email="a@example.org", login=None):
@@ -157,7 +157,21 @@ class AuthorTests(unittest.TestCase):
     def check(self, commits=None, records=(), opener=None):
         return cla.assess(opener or {"id": 10, "login": "user10"}, commits or [commit()],
                           registry(*records), set(POLICY["ignored_coauthor_emails"]),
-                          set(POLICY["ignored_coauthor_account_ids"]))
+                          set(POLICY["ignored_coauthor_account_ids"]),
+                          set(POLICY["recipient_account_ids"]))
+
+    def test_recipient_account_needs_no_record(self):
+        recipient = {"id": 30, "login": "recipient"}
+        self.assertTrue(self.check([commit(actor(30))], opener=recipient)["ok"])
+        self.assertTrue(self.check([commit(coauthors=[actor(30)])], [agreement()])["ok"])
+
+    def test_recipient_account_does_not_cover_other_authors(self):
+        recipient = {"id": 30, "login": "recipient"}
+        result = self.check([commit(actor(30), coauthors=[actor(20)])], opener=recipient)
+        self.assertEqual(result["missing"], {20: "user20"})
+        result = self.check([commit(actor(20))], opener=recipient)
+        self.assertEqual(result["missing"], {20: "user20"})
+        self.assertFalse(self.check([commit(actor(30), coauthors=[actor(None)])], opener=recipient)["ok"])
 
     def test_signed_author_passes(self):
         self.assertTrue(self.check(records=[agreement()])["ok"])
@@ -319,15 +333,16 @@ class WorkflowResultTests(unittest.TestCase):
                     cla.main()
         self.assertEqual(api.states(), ["error", "error"])
 
-    def test_bad_ignored_account_ids_fail_closed(self):
-        for bad in (["81847"], [True], [0], 81847):
+    def test_bad_account_id_lists_fail_closed(self):
+        for key, bad in [(key, bad) for key in ("ignored_coauthor_account_ids", "recipient_account_ids")
+                         for bad in (["81847"], [True], [0], 81847)]:
             api = FakeGitHub()
             api.related = [{"number": 7}]
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / ".github/cla").mkdir(parents=True)
                 (root / "CLA.md").write_bytes((ROOT / "CLA.md").read_bytes())
-                policy = {"schema_version": 1, **POLICY, "ignored_coauthor_account_ids": bad}
+                policy = {"schema_version": 1, **POLICY, key: bad}
                 (root / ".github/cla/policy.json").write_text(json.dumps(policy))
                 (root / ".github/cla/signatures.json").write_text('{"schema_version":1,"agreements":[]}')
                 with patch.object(cla, "ROOT", root), patch.object(cla, "GitHub", return_value=api), \
@@ -378,6 +393,12 @@ class WorkflowResultTests(unittest.TestCase):
         result = self.check(api, [agreement()])
         self.assertIn(20, result["missing"])
         self.assertEqual(api.states(), ["pending", "failure"])
+
+    def test_recipient_duplicate_head_opener_needs_no_record(self):
+        api = FakeGitHub()
+        api.related = [{"state": "open", "head": api.data["head"], "user": {"id": 30, "login": "recipient"}}]
+        self.assertTrue(self.check(api, [agreement()])["ok"])
+        self.assertEqual(api.states(), ["pending", "success"])
 
     def test_external_comment_cannot_impersonate_bot(self):
         api = FakeGitHub()

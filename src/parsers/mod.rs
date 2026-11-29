@@ -533,14 +533,14 @@ mod tests {
         let h = path_hints(Path::new("/var/log/apache2/error.log.2.gz"));
         assert_eq!(h.product, Some("apache"));
         assert_eq!(h.format, Some(LogFormat::ApacheError));
-        let h = path_hints(Path::new(r"test_files\web\nginx\access.json"));
-        // backslash paths are only split on Windows; on unix the whole string is one component
-        assert!(
-            h.format == Some(LogFormat::AccessJson)
-                || h.format == Some(LogFormat::Access)
-                || h.product.is_some()
-                || true
+        let h = path_hints(
+            &Path::new("test_files")
+                .join("web")
+                .join("nginx")
+                .join("access.json"),
         );
+        assert_eq!(h.product, Some("nginx"));
+        assert_eq!(h.format, Some(LogFormat::AccessJson));
         let h = path_hints(Path::new("/var/log/nginx/error.log"));
         assert_eq!(h.format, Some(LogFormat::NginxError));
         let h = path_hints(Path::new("/var/log/auth.log.1"));

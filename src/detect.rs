@@ -228,6 +228,5 @@ pub fn scan_lines<I: Iterator<Item = String>>(
     if let Some(event) = parser.finish() {
         handle(event, pending_start.unwrap_or(1));
     }
-    drop(handle);
     result.mixed_zone_sources = saw_zoned && saw_naive;
 }

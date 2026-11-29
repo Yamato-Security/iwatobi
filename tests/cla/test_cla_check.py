@@ -367,7 +367,8 @@ class WorkflowResultTests(unittest.TestCase):
         self.assertEqual(api.states(), ["pending", "failure"])
         bodies = [d["body"] for _, d, _ in api.calls if d and "body" in d]
         self.assertEqual(len(bodies), 1)
-        self.assertTrue(bodies[0].endswith("by codex"))
+        self.assertTrue(bodies[0].endswith("third-party licenses."))
+        self.assertNotIn("by codex", bodies[0])
 
     def test_partial_commit_results_replace_success_with_error(self):
         api = FakeGitHub(commits=[])

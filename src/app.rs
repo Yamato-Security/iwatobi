@@ -417,6 +417,7 @@ pub fn run(opts: &TimelineOptions) -> i32 {
         time_filter,
         custom_formats,
     };
+    let forensic_sources = forensic.as_ref().map(|export| Arc::clone(&export.sources));
     let state = Arc::new(Mutex::new(ScanState {
         forensic,
         writers,
@@ -452,12 +453,15 @@ pub fn run(opts: &TimelineOptions) -> i32 {
             b.set_message(progress_message(&target.path));
         }
         let result = scan_target(target, ruleset_ref, &scan_opts);
+        let verification = forensic_sources
+            .as_ref()
+            .map(|sources| sources[&target.display_name].verify(&result));
         with_bar_suspended(&bar, || {
             report_file(target, &result, verbose || single_file, no_color)
         });
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(export) = &mut st.forensic {
-            export.source(target, &result, ruleset_ref);
+        if let (Some(export), Some(verification)) = (&mut st.forensic, verification) {
+            export.source(target, &result, verification, ruleset_ref);
         }
         consume_result(&mut st, result, ruleset_ref, profile_ref, opts_ref);
         if let Some(b) = &bar {

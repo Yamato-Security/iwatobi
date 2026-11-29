@@ -425,7 +425,9 @@ Times use RFC 3339 strings with offsets. Unknown native time is not replaced wit
 
 The destination receives a complete JSON bundle through atomic, no-overwrite publication. It is not a stream of alert rows. The output directory must already exist and be writable.
 
-Invalid manifests and initial binding/hash failures reject the export. Before publication, Iwatobi compares source hashes that were available initially and re-reads the rule-file inventory. A changed or newly unreadable initially hashed source, or a changed rule inventory, prevents publication. Export failures return a non-zero exit status.
+An absent or non-directory output parent is rejected before scanning or writing ordinary results. Invalid manifests and initial binding/hash failures also reject the export before scanning. Manifest errors identify the manifest file and, for invalid source bindings, the zero-based entry and the problem (for example, `sources[0].sha256 must contain exactly 64 hexadecimal characters`).
+
+Before publication, Iwatobi compares source hashes that were available initially and re-reads the rule-file inventory. A changed or newly unreadable initially hashed source, or a changed rule inventory, prevents publication. Export failures return a non-zero exit status.
 
 Read errors and unqualified locations can instead be represented by source coverage and member states in a published bundle. A published bundle is therefore not a declaration that every source was read completely. Inspect these fields even when the command succeeds.
 

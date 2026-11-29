@@ -56,6 +56,104 @@ fn forensic_scan(input: &Path, rules: &Path, manifest: Option<&Path>, out: &Path
 }
 
 #[test]
+fn forensic_missing_output_directory_fails_before_writing_native_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("missing/out.json");
+    let native = dir.path().join("native.jsonl");
+    let result = run(&[
+        "dfir-timeline",
+        "-f",
+        "docs/examples/forensic/access.log",
+        "-r",
+        "rules/iwatobi/web/webserver/web_rapid_posts_to_php_index.yml",
+        "--forensic-output",
+        output.to_str().unwrap(),
+        "-o",
+        native.to_str().unwrap(),
+        "-t",
+        "jsonl",
+        "-q",
+        "-K",
+        "-w",
+    ]);
+    assert_ne!(result.code, 0);
+    assert!(!output.exists());
+    assert!(!native.exists(), "validation must happen before scanning");
+    let diagnostic = format!("{}\n{}", result.stdout, result.stderr);
+    assert!(diagnostic.contains("output directory"), "{diagnostic}");
+    assert!(diagnostic.contains("missing"), "{diagnostic}");
+}
+
+#[test]
+fn forensic_manifest_errors_identify_the_file_entry_and_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = dir.path().join("logs");
+    std::fs::create_dir(&inputs).unwrap();
+    let bytes = std::fs::read(repo().join("docs/examples/forensic/access.log")).unwrap();
+    for name in ["a.log", "b.log"] {
+        std::fs::write(inputs.join(name), &bytes).unwrap();
+    }
+    let manifest = dir.path().join("bindings.json");
+    let output = dir.path().join("out.json");
+    let binding = serde_json::json!({"acquisition_id": "synthetic-acquisition", "sources": [
+        {"input_path": "logs/a.log", "collection_id": "a", "path": "var/log/a.log", "sha256": sha256(&bytes)},
+        {"input_path": "logs/b.log", "collection_id": "b", "path": "var/log/b.log", "sha256": sha256(&bytes)}]});
+    std::fs::write(dir.path().join("unselected.log"), &bytes).unwrap();
+    let mut cases: Vec<_> = [
+        ("input_path", "absent.log".to_string(), "cannot resolve"),
+        ("input_path", "unselected.log".to_string(), "not selected"),
+        ("path", "/absolute.log".to_string(), "must be relative"),
+        ("collection_id", String::new(), "must not be empty"),
+        ("sha256", "abc".to_string(), "64 hexadecimal"),
+        ("sha256", "z".repeat(64), "64 hexadecimal"),
+        ("sha256", "0".repeat(64), "hash mismatch"),
+        ("input_path", "logs/a.log".to_string(), "duplicate input"),
+        ("unexpected", "value".to_string(), "unknown field"),
+    ]
+    .into_iter()
+    .map(|(field, value, problem)| {
+        let mut wrong = binding.clone();
+        wrong["sources"][1][field] = serde_json::json!(value);
+        (wrong.to_string(), field, problem)
+    })
+    .collect();
+    cases.push((
+        binding.to_string().replace(
+            "\"input_path\":\"logs/b.log\"",
+            "\"input_path\":\"logs/b.log\",\"input_path\":\"logs/b.log\"",
+        ),
+        "input_path",
+        "duplicate field",
+    ));
+    for (contents, field, problem) in cases {
+        std::fs::write(&manifest, contents).unwrap();
+        let result = run(&[
+            "dfir-timeline",
+            "-d",
+            inputs.to_str().unwrap(),
+            "-r",
+            "rules/iwatobi/web/webserver/web_rapid_posts_to_php_index.yml",
+            "--forensic-output",
+            output.to_str().unwrap(),
+            "--evidence-manifest",
+            manifest.to_str().unwrap(),
+            "-q",
+            "-K",
+            "-w",
+        ]);
+        assert_ne!(result.code, 0, "{field}: {problem}");
+        assert!(!output.exists());
+        let diagnostic = format!("{}\n{}", result.stdout, result.stderr);
+        for expected in [manifest.to_str().unwrap(), "sources[1]", field, problem] {
+            assert!(
+                diagnostic.contains(expected),
+                "missing {expected}: {diagnostic}"
+            );
+        }
+    }
+}
+
+#[test]
 fn forensic_export_preserves_occurrences_metadata_and_unbound_alerts() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("auth.log");
@@ -202,7 +300,11 @@ fn forensic_correlation_exports_all_members_across_plain_and_gzip_sources() {
     encoder.write_all(line.as_bytes()).unwrap();
     let compressed = encoder.finish().unwrap();
     std::fs::write(&gz, &compressed).unwrap();
+    let quiet = inputs.join("quiet.log");
+    let quiet_line = line.replace("POST /index.php", "GET /health");
+    std::fs::write(&quiet, &quiet_line).unwrap();
     let mut binding = serde_json::json!({"acquisition_id": "synthetic-acquisition", "sources": [
+        {"input_path": "logs/quiet.log", "collection_id": "collection-a", "path": "var/log/quiet.log", "sha256": sha256(quiet_line.as_bytes())},
         {"input_path": "logs/access.log", "collection_id": "collection-a", "path": "var/log/access.log", "sha256": sha256(line.repeat(2).as_bytes())},
         {"input_path": "logs/access.log.1.gz", "collection_id": "collection-a", "path": "var/log/access.log.1.gz", "sha256": sha256(&compressed)}]});
     let manifest = dir.path().join("bindings.json");
@@ -213,6 +315,19 @@ fn forensic_correlation_exports_all_members_across_plain_and_gzip_sources() {
         &rules,
         Some(&manifest),
         &dir.path().join("out.json"),
+    );
+    let sources = doc["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 3);
+    let quiet_source = sources
+        .iter()
+        .find(|s| s["binding"]["path"] == "var/log/quiet.log")
+        .unwrap();
+    assert_eq!(quiet_source["sha256"], sha256(quiet_line.as_bytes()));
+    assert_eq!(quiet_source["integrity"], "unchanged_before_after");
+    assert_eq!(quiet_source["events_after_time_filter"], 1);
+    assert_eq!(
+        quiet_source["coverage"],
+        "parser_completed_not_full_recognition"
     );
     let alerts = doc["alerts"].as_array().unwrap();
     assert_eq!(alerts.len(), 1);

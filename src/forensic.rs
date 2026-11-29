@@ -1,3 +1,16 @@
+// Copyright (C) 2026 Shirofune Security Co., Ltd.
+//
+// Unless explicitly acquired and licensed from Licensor under another license, the contents of this
+// file are subject to the Reciprocal Public License ("RPL") Version 1.5, or subsequent versions as
+// allowed by the RPL, and You may not copy or use this file in either source code or executable
+// form, except in compliance with the terms and conditions of the RPL.
+//
+// All software distributed under the RPL is provided strictly on an "AS IS" basis, WITHOUT WARRANTY
+// OF ANY KIND, EITHER EXPRESS OR IMPLIED, AND LICENSOR HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+// INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+// PURPOSE, QUIET ENJOYMENT, OR NON-INFRINGEMENT. See the RPL for specific language governing rights
+// and limitations under the RPL.
+
 //! Optional native detection interchange. Never feeds normalized records into Sigma.
 use crate::{
     correlate::{BaseHit, CorrelationHit},
@@ -6,6 +19,7 @@ use crate::{
     input::{self, ScanTarget},
     rules::{RuleMeta, RuleSet},
 };
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +28,7 @@ use std::{
     fs,
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub fn hash(path: &Path) -> io::Result<String> {
@@ -42,8 +57,9 @@ pub fn rule_inventory(path: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
 #[serde(deny_unknown_fields)]
 struct BindingManifest {
     acquisition_id: Option<String>,
+    // Parse entries separately to name their index, retaining duplicate-field rejection.
     #[serde(default)]
-    sources: Vec<Binding>,
+    sources: Vec<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -55,140 +71,23 @@ struct Binding {
     sha256: String,
 }
 
-struct Source {
+pub struct Source {
     path: PathBuf,
     before: Option<String>,
     binding: Option<Binding>,
     mtime: Option<String>,
 }
 
-pub struct Export {
-    output: PathBuf,
-    run_id: String,
-    started_at: String,
-    acquisition: Value,
-    sources: BTreeMap<String, Source>,
-    source_reports: Vec<Value>,
-    locations: BTreeMap<(String, usize), Value>,
-    alerts: Vec<Value>,
-    rules: BTreeMap<PathBuf, String>,
-    rules_path: PathBuf,
-    settings: Value,
+pub struct SourceVerification {
+    stable: bool,
+    lines: BTreeMap<usize, bool>,
 }
 
-impl Export {
-    pub fn new(
-        output: &Path,
-        manifest: Option<&Path>,
-        targets: &[ScanTarget],
-        rules_path: &Path,
-        rules: BTreeMap<PathBuf, String>,
-        settings: Value,
-    ) -> io::Result<Self> {
-        if output.exists() {
-            return Err(io::Error::other("forensic output already exists"));
-        }
-        let manifest_path = manifest.map(fs::canonicalize).transpose()?;
-        let doc: BindingManifest = match manifest {
-            Some(p) => serde_json::from_slice(&fs::read(p)?)?,
-            None => BindingManifest::default(),
-        };
-        if doc
-            .acquisition_id
-            .as_ref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            return Err(io::Error::other("empty acquisition ID"));
-        }
-        let acquisition = match doc.acquisition_id {
-            Some(id) => json!({"id": id, "status": "supplied"}),
-            None => json!({"id": null, "status": "unbound"}),
-        };
-        let mut bindings = BTreeMap::new();
-        let mut destinations = BTreeSet::new();
-        for mut b in doc.sources {
-            if b.collection_id.is_empty()
-                || b.path.is_empty()
-                || b.path.starts_with('/')
-                || b.path.contains('\\')
-                || b.path
-                    .split('/')
-                    .any(|s| s.is_empty() || s == "." || s == "..")
-                || b.sha256.len() != 64
-                || !b.sha256.bytes().all(|c| c.is_ascii_hexdigit())
-            {
-                return Err(io::Error::other("invalid source binding"));
-            }
-            b.sha256.make_ascii_lowercase();
-            if !destinations.insert((b.collection_id.clone(), b.path.clone())) {
-                return Err(io::Error::other("ambiguous canonical source binding"));
-            }
-            let path = if b.input_path.is_absolute() {
-                b.input_path.clone()
-            } else {
-                manifest_path
-                    .as_ref()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join(&b.input_path)
-            };
-            if bindings.insert(fs::canonicalize(path)?, b).is_some() {
-                return Err(io::Error::other("duplicate input binding"));
-            }
-        }
-        let mut sources = BTreeMap::new();
-        for target in targets {
-            let binding = fs::canonicalize(&target.path)
-                .ok()
-                .and_then(|p| bindings.remove(&p));
-            let before = hash(&target.path).ok();
-            if let Some(b) = &binding
-                && before.as_deref() != Some(&b.sha256)
-            {
-                return Err(io::Error::other(format!(
-                    "source hash mismatch: {}",
-                    target.path.display()
-                )));
-            }
-            let mtime = fs::metadata(&target.path)
-                .and_then(|m| m.modified())
-                .ok()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
-            sources.insert(
-                target.display_name.clone(),
-                Source {
-                    path: target.path.clone(),
-                    before,
-                    binding,
-                    mtime,
-                },
-            );
-        }
-        if !bindings.is_empty() {
-            return Err(io::Error::other(
-                "manifest contains inputs not selected for this scan",
-            ));
-        }
-        Ok(Self {
-            output: output.into(),
-            run_id: uuid::Uuid::new_v4().to_string(),
-            started_at: chrono::Utc::now().to_rfc3339(),
-            acquisition,
-            sources,
-            source_reports: vec![],
-            locations: BTreeMap::new(),
-            alerts: vec![],
-            rules,
-            rules_path: rules_path.into(),
-            settings,
-        })
-    }
-
-    pub fn source(&mut self, target: &ScanTarget, result: &ScanResult, rules: &RuleSet) {
-        let source = &self.sources[&target.display_name];
-        let after = hash(&source.path).ok();
-        let stable = source.before.is_some() && source.before == after;
+impl Source {
+    /// Run file I/O in the scan worker, before it takes the shared results lock.
+    pub fn verify(&self, result: &ScanResult) -> SourceVerification {
+        let after = hash(&self.path).ok();
+        let mut stable = self.before.is_some() && self.before == after;
         let mut raw: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
         for d in &result.detections {
             raw.entry(d.line).or_default().insert(&d.event.raw);
@@ -199,9 +98,10 @@ impl Export {
             }
         }
         let mut matching = BTreeSet::new();
-        if stable
+        if !raw.is_empty()
+            && stable
             && result.read_error.is_none()
-            && let Ok(mut reader) = input::open_reader(&source.path)
+            && let Ok(mut reader) = input::open_reader(&self.path)
         {
             let mut buf = Vec::new();
             let mut line_no = 0;
@@ -234,12 +134,219 @@ impl Export {
             if !compatible {
                 matching.clear();
             }
+            // The second reader is also bounded by the immutable-file assumption.
+            stable = hash(&self.path).ok() == after;
         }
-        // The second reader is also bounded by the immutable-file assumption; check after it.
-        let stable = stable && hash(&source.path).ok() == after;
-        for line in raw.keys() {
+        SourceVerification {
+            stable,
+            lines: raw
+                .keys()
+                .map(|line| (*line, matching.contains(line)))
+                .collect(),
+        }
+    }
+}
+
+pub struct Export {
+    output: PathBuf,
+    run_id: String,
+    started_at: String,
+    acquisition: Value,
+    pub sources: Arc<BTreeMap<String, Source>>,
+    source_reports: Vec<Value>,
+    locations: BTreeMap<(String, usize), Value>,
+    alerts: Vec<Value>,
+    rules: BTreeMap<PathBuf, String>,
+    rules_path: PathBuf,
+    settings: Value,
+}
+
+impl Export {
+    pub fn new(
+        output: &Path,
+        manifest: Option<&Path>,
+        targets: &[ScanTarget],
+        rules_path: &Path,
+        rules: BTreeMap<PathBuf, String>,
+        settings: Value,
+    ) -> io::Result<Self> {
+        if output.exists() {
+            return Err(io::Error::other("forensic output already exists"));
+        }
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if !parent.is_dir() {
+            return Err(io::Error::other(format!(
+                "forensic output directory does not exist or is not a directory: {}",
+                parent.display()
+            )));
+        }
+        let manifest_error = |message| {
+            io::Error::other(format!(
+                "evidence manifest {}: {message}",
+                manifest.unwrap_or(Path::new("")).display()
+            ))
+        };
+        let manifest_path = manifest
+            .map(|p| {
+                fs::canonicalize(p).map_err(|e| manifest_error(format!("cannot resolve: {e}")))
+            })
+            .transpose()?;
+        let doc: BindingManifest = match manifest {
+            Some(p) => serde_json::from_slice(
+                &fs::read(p).map_err(|e| manifest_error(format!("cannot read: {e}")))?,
+            )
+            .map_err(|e| manifest_error(e.to_string()))?,
+            None => BindingManifest::default(),
+        };
+        if doc
+            .acquisition_id
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(manifest_error("acquisition_id must not be empty".into()));
+        }
+        let acquisition = match doc.acquisition_id {
+            Some(id) => json!({"id": id, "status": "supplied"}),
+            None => json!({"id": null, "status": "unbound"}),
+        };
+        let mut bindings = BTreeMap::new();
+        let mut destinations = BTreeSet::new();
+        for (i, value) in doc.sources.into_iter().enumerate() {
+            let mut b: Binding = serde_json::from_str(value.get())
+                .map_err(|e| manifest_error(format!("sources[{i}]: {e}")))?;
+            if b.collection_id.is_empty() {
+                return Err(manifest_error(format!(
+                    "sources[{i}].collection_id must not be empty"
+                )));
+            }
+            if b.path.is_empty()
+                || b.path.starts_with('/')
+                || b.path.contains('\\')
+                || b.path
+                    .split('/')
+                    .any(|s| s.is_empty() || s == "." || s == "..")
+            {
+                return Err(manifest_error(format!(
+                    "sources[{i}].path must be relative with non-empty '/'-separated components, without '.' or '..'"
+                )));
+            }
+            if b.sha256.len() != 64 || !b.sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(manifest_error(format!(
+                    "sources[{i}].sha256 must contain exactly 64 hexadecimal characters"
+                )));
+            }
+            b.sha256.make_ascii_lowercase();
+            if !destinations.insert((b.collection_id.clone(), b.path.clone())) {
+                return Err(manifest_error(format!(
+                    "sources[{i}].collection_id/path duplicate a canonical source binding"
+                )));
+            }
+            let path = if b.input_path.is_absolute() {
+                b.input_path.clone()
+            } else {
+                manifest_path
+                    .as_ref()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join(&b.input_path)
+            };
+            let path = fs::canonicalize(&path).map_err(|e| {
+                manifest_error(format!(
+                    "sources[{i}].input_path cannot resolve {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if bindings.insert(path, (i, b)).is_some() {
+                return Err(manifest_error(format!(
+                    "sources[{i}].input_path is a duplicate input binding"
+                )));
+            }
+        }
+        let inputs: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                let binding = fs::canonicalize(&target.path)
+                    .ok()
+                    .and_then(|p| bindings.remove(&p));
+                (target, binding)
+            })
+            .collect();
+        if let Some((path, (i, _))) = bindings.first_key_value() {
+            return Err(manifest_error(format!(
+                "sources[{i}].input_path is not selected for this scan: {}",
+                path.display()
+            )));
+        }
+        // Complete every initial hash before any worker scans, without serializing file I/O.
+        let sources: io::Result<BTreeMap<_, _>> = inputs
+            .into_par_iter()
+            .map(|(target, binding)| {
+                let before = match hash(&target.path) {
+                    Ok(hash) => Some(hash),
+                    Err(e) => {
+                        if let Some((i, _)) = &binding {
+                            return Err(manifest_error(format!(
+                                "sources[{i}].input_path cannot hash {}: {e}",
+                                target.path.display()
+                            )));
+                        }
+                        None
+                    }
+                };
+                if let Some((i, b)) = &binding
+                    && before.as_deref() != Some(&b.sha256)
+                {
+                    return Err(manifest_error(format!(
+                        "sources[{i}].sha256 source hash mismatch: {}",
+                        target.path.display()
+                    )));
+                }
+                let mtime = fs::metadata(&target.path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+                Ok((
+                    target.display_name.clone(),
+                    Source {
+                        path: target.path.clone(),
+                        before,
+                        binding: binding.map(|(_, b)| b),
+                        mtime,
+                    },
+                ))
+            })
+            .collect();
+        Ok(Self {
+            output: output.into(),
+            run_id: uuid::Uuid::new_v4().to_string(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            acquisition,
+            sources: Arc::new(sources?),
+            source_reports: vec![],
+            locations: BTreeMap::new(),
+            alerts: vec![],
+            rules,
+            rules_path: rules_path.into(),
+            settings,
+        })
+    }
+
+    pub fn source(
+        &mut self,
+        target: &ScanTarget,
+        result: &ScanResult,
+        verification: SourceVerification,
+        rules: &RuleSet,
+    ) {
+        let source = &self.sources[&target.display_name];
+        let stable = verification.stable;
+        for (line, matching) in verification.lines {
             let bound = source.binding.is_some() && self.acquisition["status"] == "supplied";
-            let exact = stable && bound && matching.contains(line);
+            let exact = stable && bound && matching;
             let reference = source.binding.as_ref().map(|b| json!({
                 "collection_id": b.collection_id, "path": b.path, "sha256": b.sha256,
                 "locator": {"kind": "text_line", "line": line, "coordinate": "decoded_decompressed_1_based"},
@@ -249,13 +356,13 @@ impl Export {
                 "source_changed_or_unreadable"
             } else if !bound {
                 "unbound"
-            } else if !matching.contains(line) {
+            } else if !matching {
                 "partial"
             } else {
                 "exact"
             };
             self.locations.insert(
-                (target.display_name.clone(), *line),
+                (target.display_name.clone(), line),
                 json!({
                     "status": status, "source_refs": reference.into_iter().collect::<Vec<_>>(),
                     "native_location": {"file": target.display_name, "line": line},
@@ -309,19 +416,20 @@ impl Export {
     }
 
     pub fn finish(mut self, skipped_missing_group_by: usize, rules: &RuleSet) -> io::Result<()> {
-        for source in self.sources.values() {
+        self.sources.par_iter().try_for_each(|(_, source)| {
             if source.before.is_some() && hash(&source.path).ok() != source.before {
                 return Err(io::Error::other(
                     "source changed before publication; forensic export not published",
                 ));
             }
-        }
+            Ok(())
+        })?;
         if rule_inventory(&self.rules_path)? != self.rules {
             return Err(io::Error::other(
                 "rules changed during scan; forensic export not published",
             ));
         }
-        self.alerts.sort_by_key(Value::to_string);
+        self.alerts.sort_by_cached_key(Value::to_string);
         for (i, alert) in self.alerts.iter_mut().enumerate() {
             let members = alert["members"].as_array().unwrap();
             let exact = members
@@ -340,7 +448,7 @@ impl Export {
             alert["uac"] = json!({"acquisition": self.acquisition, "run_id": self.run_id});
             alert["event"] = json!({"kind": "alert"});
         }
-        self.source_reports.sort_by_key(Value::to_string);
+        self.source_reports.sort_by_cached_key(Value::to_string);
         let doc = json!({"schema": "iwatobi-forensic-1.0.0", "source_reference_profile": "uac-1.0.0",
             "run": {"id": self.run_id, "tool": "iwatobi", "version": env!("CARGO_PKG_VERSION"),
                 "started_at": self.started_at, "completed_at": chrono::Utc::now().to_rfc3339(),

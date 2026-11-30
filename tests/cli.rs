@@ -84,7 +84,9 @@ fn forensic_missing_output_directory_fails_before_writing_native_results() {
     assert!(diagnostic.contains("missing"), "{diagnostic}");
 }
 
-#[cfg(unix)]
+// macOS (APFS and HFS+) refuses file names that are not valid UTF-8, so two different names
+// cannot display the same there.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn forensic_sources_with_identical_display_names_keep_their_own_evidence() {
     use std::ffi::OsStr;

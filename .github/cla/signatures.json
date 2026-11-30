@@ -1,4 +1,19 @@
 {
   "schema_version": 1,
-  "agreements": []
+  "agreements": [
+    {
+      "record_id": "cla-1.1-truekonrads-20261130",
+      "cla_version": "1.1",
+      "cla_sha256": "3c2af2a090f25d70107317db5af0cbcb2648be851e9b69e339f7a8e9a677ee05",
+      "github_user_ids": [
+        1421150
+      ],
+      "github_logins": {
+        "1421150": "truekonrads"
+      },
+      "verified_by_github_user_id": 43838376,
+      "verified_at": "2026-11-30T04:53:24Z",
+      "evidence_ref": "https://github.com/Yamato-Security/iwatobi/pull/17#issuecomment-7252420577"
+    }
+  ]
 }

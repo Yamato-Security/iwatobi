@@ -113,7 +113,7 @@ fn write_entry(level: &str, msg: &str) {
 }
 
 fn command_line() -> String {
-    std::env::args().collect::<Vec<_>>().join(" ")
+    crate::util::display_arguments().join(" ")
 }
 
 fn create_log(dir: &Path, command_line: &str) -> std::io::Result<ErrorLog> {

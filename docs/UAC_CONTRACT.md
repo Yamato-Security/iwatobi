@@ -371,6 +371,8 @@ An exact alert reference does not say how much of its source was recognised. Eac
 
 | Source field or value | Meaning |
 | --- | --- |
+| `source_index` | Zero-based index into this run’s `sources` array. A member’s `native_location.source_index` identifies the file even when two OS paths have the same display text. |
+| `input_path_bytes` | Original Unix path bytes, present when the filename cannot be represented as UTF-8. |
 | `binding: null` | No shared identity was supplied for this file. |
 | `integrity: unchanged_before_after` | Source hashes agreed around reading and reference qualification. |
 | `integrity: unresolved` | Source integrity could not be established. |
@@ -423,7 +425,7 @@ Times use RFC 3339 strings with offsets. Unknown native time is not replaced wit
 
 ## Publication and failure behaviour
 
-The destination receives a complete JSON bundle through atomic, no-overwrite publication. It is not a stream of alert rows. The output directory must already exist and be writable.
+The destination receives a complete JSON bundle through atomic, no-overwrite publication. It is not a stream of alert rows. The output directory must already exist and be writable. Iwatobi checks ordinary output destinations against the evidence inputs and manifest before overwriting any files, including when a destination is a hard link.
 
 An absent or non-directory output parent is rejected before scanning or writing ordinary results. Invalid manifests and initial binding/hash failures also reject the export before scanning. Manifest errors identify the manifest file and, for invalid source bindings, the zero-based entry and the problem (for example, `sources[0].sha256 must contain exactly 64 hexadecimal characters`).
 

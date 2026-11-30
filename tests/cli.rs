@@ -84,6 +84,142 @@ fn forensic_missing_output_directory_fails_before_writing_native_results() {
     assert!(diagnostic.contains("missing"), "{diagnostic}");
 }
 
+#[cfg(unix)]
+#[test]
+fn forensic_sources_with_identical_display_names_keep_their_own_evidence() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let logs = tmp.path().join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    let valid = logs.join("access-�.log");
+    let other = logs.join(OsStr::from_bytes(b"access-\x80.log"));
+    assert_eq!(valid.display().to_string(), other.display().to_string());
+    let bytes = std::fs::read(repo().join("docs/examples/forensic/access.log")).unwrap();
+    std::fs::write(&valid, &bytes).unwrap();
+    let mut different = bytes.clone();
+    different.push(b'\n');
+    std::fs::write(&other, &different).unwrap();
+    let manifest = tmp.path().join("binding.json");
+    let binding = serde_json::json!({"acquisition_id":"case","sources":[{
+        "input_path": valid, "collection_id":"host", "path":"apache/access.log","sha256":sha256(&bytes)
+    }]});
+    std::fs::write(&manifest, binding.to_string()).unwrap();
+    let rules = repo().join("rules/iwatobi/web/webserver/web_rapid_posts_to_php_index.yml");
+    let doc = forensic_scan(
+        &logs,
+        &rules,
+        Some(&manifest),
+        &tmp.path().join("bundle.json"),
+    );
+    let sources = doc["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    let bound = sources
+        .iter()
+        .find(|s| s["sha256"] == sha256(&bytes))
+        .unwrap();
+    let unbound = sources
+        .iter()
+        .find(|s| s["sha256"] == sha256(&different))
+        .unwrap();
+    assert_ne!(bound["source_index"], unbound["source_index"]);
+    assert!(unbound["binding"].is_null());
+    assert_eq!(
+        unbound["input_path_bytes"],
+        serde_json::json!(other.as_os_str().as_bytes())
+    );
+    let alert = &doc["alerts"][0];
+    assert_eq!(alert["members_total"], 6);
+    assert_eq!(alert["exact_members"], 3);
+    assert_eq!(alert["evidence_status"], "partial");
+    let mut qualified = Vec::new();
+    for member in alert["members"].as_array().unwrap() {
+        let location = &member["evidence"]["location"];
+        let source = &location["native_location"]["source_index"];
+        if source == &bound["source_index"] {
+            assert_eq!(location["status"], "exact");
+            let reference = &location["source_refs"][0];
+            assert_eq!(reference["sha256"], sha256(&bytes));
+            qualified.push(reference["locator"]["line"].as_u64().unwrap());
+        } else {
+            assert_eq!(source, &unbound["source_index"]);
+            assert_eq!(location["status"], "unbound");
+            assert_eq!(location["source_refs"], serde_json::json!([]));
+        }
+    }
+    qualified.sort();
+    assert_eq!(qualified, [1, 2, 3]);
+
+    // Passing the non-UTF-8 path directly must also work, including recording the OS arguments.
+    let out = tmp.path().join("single.json");
+    let result = Command::new(bin())
+        .current_dir(repo())
+        .args(["dfir-timeline", "-f"])
+        .arg(&other)
+        .arg("-r")
+        .arg(&rules)
+        .arg("--forensic-output")
+        .arg(&out)
+        .args(["-q", "-K", "-w", "-Q"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let direct: Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    assert_eq!(direct["sources"][0]["sha256"], sha256(&different));
+}
+
+#[test]
+fn clobber_rejects_manifest_and_hard_linked_inputs_before_any_output_is_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let logs = tmp.path().join("inputs");
+    std::fs::create_dir(&logs).unwrap();
+    let input = logs.join("access.log");
+    let bytes = std::fs::read(repo().join("docs/examples/forensic/access.log")).unwrap();
+    std::fs::write(&input, &bytes).unwrap();
+    let manifest = tmp.path().join("binding.json");
+    let binding = serde_json::json!({"acquisition_id":"case","sources":[{
+        "input_path": input, "collection_id":"host", "path":"apache/access.log","sha256":sha256(&bytes)
+    }]}).to_string();
+    std::fs::write(&manifest, &binding).unwrap();
+
+    let manifest_link = tmp.path().join("manifest-alias.json");
+    let evidence_link = tmp.path().join("evidence-alias.json");
+    std::fs::hard_link(&manifest, &manifest_link).unwrap();
+    std::fs::hard_link(&input, &evidence_link).unwrap();
+    let bundle = tmp.path().join("bundle.json");
+    for output in [&manifest, &manifest_link, &evidence_link] {
+        let result = run(&[
+            "dfir-timeline",
+            "-d",
+            logs.to_str().unwrap(),
+            "-r",
+            "rules/iwatobi/web/webserver/web_rapid_posts_to_php_index.yml",
+            "--forensic-output",
+            bundle.to_str().unwrap(),
+            "--evidence-manifest",
+            manifest.to_str().unwrap(),
+            "-C",
+            "-t",
+            "csv,json",
+            "-o",
+            output.to_str().unwrap(),
+            "-q",
+            "-K",
+            "-w",
+            "-Q",
+        ]);
+        assert_ne!(result.code, 0);
+        assert!(!output.with_extension("csv").exists());
+        assert!(!bundle.exists());
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), binding);
+    }
+}
+
 #[test]
 fn forensic_manifest_errors_identify_the_file_entry_and_problem() {
     let dir = tempfile::tempdir().unwrap();

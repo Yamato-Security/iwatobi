@@ -19,6 +19,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use termcolor::{BufferWriter, Color, ColorChoice, ColorSpec, WriteColor};
 
+/// Render OS arguments for logs and JSON. Actual paths are parsed from the OS arguments.
+pub fn display_arguments() -> Vec<String> {
+    std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// Print `msg` to stdout in `color` (or the default color when `None`).
 pub fn p(color: Option<Color>, msg: &str, newline: bool) {
     // Only emit escape sequences when there is a color to set: `set_color` with an empty spec

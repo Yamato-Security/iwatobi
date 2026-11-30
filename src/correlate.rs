@@ -44,6 +44,7 @@
 
 use crate::errorlog::log_warn;
 use crate::event::ParsedEvent;
+use crate::input::HitSource;
 use crate::rules::CorrelationRule;
 use chrono::{DateTime, Utc};
 use sigma_rust::Event;
@@ -65,10 +66,10 @@ pub struct BaseHit {
     /// `RuleTitle (file:line)` for the correlation's Details column.
     pub summary: String,
     /// Where the event was read, for a stable order of hits that share a timestamp.
-    pub file: Arc<str>,
+    pub file: Arc<HitSource>,
     pub line: usize,
     /// Native parsed member retained only for the opt-in forensic export.
-    pub native: Option<ParsedEvent>,
+    pub native: Option<Arc<ParsedEvent>>,
 }
 
 /// A fired correlation.
@@ -108,14 +109,12 @@ pub fn make_base_hit(
     event: &Event,
     parsed: &ParsedEvent,
     timestamp: DateTime<Utc>,
-    summary: String,
+    (file, line): (Arc<HitSource>, usize),
 ) -> BaseHit {
     let section = &corr.spec.correlation;
-    let identifiers: &[String] = corr
-        .base_rules
-        .get(base_index)
-        .map(|b| b.identifiers.as_slice())
-        .unwrap_or(&[]);
+    let base = corr.base_rules.get(base_index);
+    let title = base.map_or("", |b| b.meta.title.as_str());
+    let identifiers: &[String] = base.map(|b| b.identifiers.as_slice()).unwrap_or(&[]);
     let aliases = section.aliases.as_ref();
     // A present-but-null value (CLF `-`, a JSON key without a value) is no value: it must not
     // merge unrelated clients into one group or count as a distinct value. sigma-rust renders
@@ -145,9 +144,9 @@ pub fn make_base_hit(
         group_values,
         value_field,
         hostname: parsed.hostname.clone(),
-        summary,
-        file: Arc::from(""),
-        line: 0,
+        summary: format!("{title} ({}:{line})", file.display_name),
+        file,
+        line,
         native: None,
     }
 }
@@ -752,7 +751,13 @@ level: informational
             &sigma,
             &ev,
             ts(when),
-            format!("{bi} (test.log:1)"),
+            (
+                Arc::new(HitSource {
+                    display_name: "test.log".into(),
+                    index: 0,
+                }),
+                1,
+            ),
         )
     }
 
@@ -769,12 +774,11 @@ level: informational
             corr.base_rules[bi].rule.is_match(&sigma),
             "fixture message must match base rule {bi}"
         );
-        let summary = format!(
-            "{} (php-error.log:{})",
-            corr.base_rules[bi].meta.title,
-            bi + 1
-        );
-        make_base_hit(corr, 0, bi, &sigma, &ev, ts(when), summary)
+        let file = Arc::new(HitSource {
+            display_name: "php-error.log".into(),
+            index: 0,
+        });
+        make_base_hit(corr, 0, bi, &sigma, &ev, ts(when), (file, bi + 1))
     }
 
     fn post_hit(corr: &CorrelationRule, when: &str, ip: &str) -> BaseHit {
@@ -841,7 +845,14 @@ correlation:
         );
         assert_eq!(h.value_field, Some("alice".to_string()));
         assert_eq!(h.hostname, Some("web01".to_string()));
-        assert_eq!(h.summary, "0 (test.log:1)");
+        assert_eq!(
+            h.summary,
+            format!("{} (test.log:1)", corr.base_rules[0].meta.title)
+        );
+        // A native-only scan can retain millions of base hits. Optional forensic evidence
+        // costs at most one pointer per hit until the caller requests its decoded payload.
+        assert!(h.native.is_none());
+        assert!(std::mem::size_of_val(&h.native) <= std::mem::size_of::<usize>());
     }
 
     #[test]
@@ -1695,7 +1706,10 @@ correlation:
                 &[("cs-method", method.into())],
                 None,
             );
-            h.file = Arc::from("access.log");
+            h.file = Arc::new(HitSource {
+                display_name: "access.log".into(),
+                index: 0,
+            });
             h.line = line;
             h
         };

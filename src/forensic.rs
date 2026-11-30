@@ -16,7 +16,7 @@ use crate::{
     correlate::{BaseHit, CorrelationHit},
     detect::ScanResult,
     event::ParsedEvent,
-    input::{self, ScanTarget},
+    input::{self, HitSource, ScanTarget},
     rules::{RuleMeta, RuleSet},
 };
 use rayon::prelude::*;
@@ -152,9 +152,9 @@ pub struct Export {
     run_id: String,
     started_at: String,
     acquisition: Value,
-    pub sources: Arc<BTreeMap<String, Source>>,
+    pub sources: Arc<Vec<Source>>,
     source_reports: Vec<Value>,
-    locations: BTreeMap<(String, usize), Value>,
+    locations: BTreeMap<(usize, usize), Value>,
     alerts: Vec<Value>,
     rules: BTreeMap<PathBuf, String>,
     rules_path: PathBuf,
@@ -282,7 +282,7 @@ impl Export {
             )));
         }
         // Complete every initial hash before any worker scans, without serializing file I/O.
-        let sources: io::Result<BTreeMap<_, _>> = inputs
+        let sources: io::Result<Vec<_>> = inputs
             .into_par_iter()
             .map(|(target, binding)| {
                 let before = match hash(&target.path) {
@@ -309,15 +309,12 @@ impl Export {
                     .and_then(|m| m.modified())
                     .ok()
                     .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
-                Ok((
-                    target.display_name.clone(),
-                    Source {
-                        path: target.path.clone(),
-                        before,
-                        binding: binding.map(|(_, b)| b),
-                        mtime,
-                    },
-                ))
+                Ok(Source {
+                    path: target.path.clone(),
+                    before,
+                    binding: binding.map(|(_, b)| b),
+                    mtime,
+                })
             })
             .collect();
         Ok(Self {
@@ -337,12 +334,13 @@ impl Export {
 
     pub fn source(
         &mut self,
+        source_index: usize,
         target: &ScanTarget,
         result: &ScanResult,
         verification: SourceVerification,
         rules: &RuleSet,
     ) {
-        let source = &self.sources[&target.display_name];
+        let source = &self.sources[source_index];
         let stable = verification.stable;
         for (line, matching) in verification.lines {
             let bound = source.binding.is_some() && self.acquisition["status"] == "supplied";
@@ -362,20 +360,25 @@ impl Export {
                 "exact"
             };
             self.locations.insert(
-                (target.display_name.clone(), line),
+                (source_index, line),
                 json!({
                     "status": status, "source_refs": reference.into_iter().collect::<Vec<_>>(),
-                    "native_location": {"file": target.display_name, "line": line},
+                    "native_location": {"source_index": source_index, "file": target.display_name, "line": line},
                     "coverage": if exact { "single_line" } else { "unqualified_record_extent" }
                 }),
             );
         }
-        self.source_reports.push(json!({"input_path": target.display_name, "sha256": source.before,
+        let mut report = json!({"source_index": source_index, "input_path": target.display_name, "sha256": source.before,
             "binding": source.binding.as_ref().map(|b| json!({"collection_id": b.collection_id, "path": b.path, "sha256": b.sha256})),
             "mtime": source.mtime, "integrity": if stable {"unchanged_before_after"} else {"unresolved"},
             "format": result.format.as_ref().map(|f| f.name()), "events_after_time_filter": result.events,
             "skipped": result.skipped.as_ref().map(ToString::to_string), "read_error": result.read_error,
-            "coverage": if result.skipped.is_some() {"not_scanned"} else if result.read_error.is_some() {"partial"} else {"parser_completed_not_full_recognition"}}));
+            "coverage": if result.skipped.is_some() {"not_scanned"} else if result.read_error.is_some() {"partial"} else {"parser_completed_not_full_recognition"}});
+        if cfg!(unix) && target.path.to_str().is_none() {
+            // Preserve the original filename even when JSON text can only display a replacement character.
+            report["input_path_bytes"] = json!(target.path.as_os_str().as_encoded_bytes());
+        }
+        self.source_reports.push(report);
         for d in &result.detections {
             let evidence = self.evidence(&d.file, d.line, Some(&d.event));
             self.alerts.push(json!({"kind": "single", "rule_index": d.rule_index, "rule": rule(&rules.rules[d.rule_index].meta),
@@ -385,9 +388,9 @@ impl Export {
         }
     }
 
-    fn evidence(&self, file: &str, line: usize, native: Option<&ParsedEvent>) -> Value {
-        let location = self.locations.get(&(file.into(), line)).cloned().unwrap_or_else(||
-            json!({"status": "unresolved", "source_refs": [], "native_location": {"file": file, "line": line}}));
+    fn evidence(&self, file: &HitSource, line: usize, native: Option<&ParsedEvent>) -> Value {
+        let location = self.locations.get(&(file.index, line)).cloned().unwrap_or_else(||
+            json!({"status": "unresolved", "source_refs": [], "native_location": {"source_index": file.index, "file": file.display_name, "line": line}}));
         json!({"location": location, "native": native.map(|e| json!({"raw": e.raw,
             "representation": "iwatobi_decoded_native_not_original_bytes", "match_text": e.match_text,
             "fields": e.fields.iter().map(|(k,v)| json!({"name": k, "value": v.to_json()})).collect::<Vec<_>>(),
@@ -405,7 +408,7 @@ impl Export {
                 json!({
             "base_rule_index": m.base_index,
             "rule": rule(&corr.base_rules[m.base_index].meta),
-            "evidence": self.evidence(&m.file, m.line, m.native.as_ref())})
+            "evidence": self.evidence(&m.file, m.line, m.native.as_deref())})
             })
             .collect();
         self.alerts.push(json!({"kind": "correlation", "correlation_index": hit.correlation_index, "rule": rule(&corr.meta),
@@ -416,7 +419,7 @@ impl Export {
     }
 
     pub fn finish(mut self, skipped_missing_group_by: usize, rules: &RuleSet) -> io::Result<()> {
-        self.sources.par_iter().try_for_each(|(_, source)| {
+        self.sources.par_iter().try_for_each(|source| {
             if source.before.is_some() && hash(&source.path).ok() != source.before {
                 return Err(io::Error::other(
                     "source changed before publication; forensic export not published",
@@ -448,13 +451,14 @@ impl Export {
             alert["uac"] = json!({"acquisition": self.acquisition, "run_id": self.run_id});
             alert["event"] = json!({"kind": "alert"});
         }
-        self.source_reports.sort_by_cached_key(Value::to_string);
+        self.source_reports
+            .sort_by_key(|s| s["source_index"].as_u64().unwrap());
         let doc = json!({"schema": "iwatobi-forensic-1.0.0", "source_reference_profile": "uac-1.0.0",
             "run": {"id": self.run_id, "tool": "iwatobi", "version": env!("CARGO_PKG_VERSION"),
                 "started_at": self.started_at, "completed_at": chrono::Utc::now().to_rfc3339(),
                 "executable_sha256": hash(&std::env::current_exe()?)?,
                 "sigma_dependency": "sigma-rust v0.7.2", "cargo_lock_sha256": format!("{:x}", Sha256::digest(include_bytes!("../Cargo.lock"))),
-                "settings": self.settings, "rules": self.rules.iter().map(|(p,h)| json!({"path": p,"sha256":h})).collect::<Vec<_>>(),
+                "settings": self.settings, "rules": self.rules.iter().map(|(p,h)| json!({"path": p.display().to_string(),"sha256":h})).collect::<Vec<_>>(),
                 "loaded_rules": rules.rules.iter().map(|r| rule(&r.meta)).collect::<Vec<_>>(),
                 "loaded_correlations": rules.correlations.iter().map(|r| json!({"rule": rule(&r.meta),
                     "base_rules": r.base_rules.iter().map(|b| rule(&b.meta)).collect::<Vec<_>>()})).collect::<Vec<_>>(),
@@ -476,7 +480,7 @@ impl Export {
 
 fn rule(meta: &RuleMeta) -> Value {
     json!({"id": meta.id, "name": meta.title, "level": meta.level, "description": meta.description,
-        "source": meta.source.as_ref().map(|(p,h)| json!({"path": p, "sha256": h})),
+        "source": meta.source.as_ref().map(|(p,h)| json!({"path": p.display().to_string(), "sha256": h})),
         "tags": meta.tags, "file": meta.rule_file, "author": meta.author, "status": meta.status,
         "created": meta.date, "modified": meta.modified, "references": meta.references,
         "false_positives": meta.falsepositives})

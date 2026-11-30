@@ -37,6 +37,9 @@ terminal_size = "0.4"
 tempfile = "3"
 yaml_serde = "0.10"
 
+[target.'cfg(not(unix))'.dependencies]
+same-file = "1"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

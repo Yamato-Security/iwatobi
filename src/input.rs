@@ -22,6 +22,13 @@ use crate::parsers::FileFormat;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+/// Run-local source identity. The display name can be identical for distinct OS paths.
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HitSource {
+    pub display_name: String,
+    pub index: usize,
+}
+
 /// One file (or stream) to scan.
 #[derive(Clone, Debug)]
 pub struct ScanTarget {

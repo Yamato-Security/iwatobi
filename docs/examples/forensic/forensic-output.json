@@ -12,7 +12,7 @@
       "group_values": [
         "192.0.2.17"
       ],
-      "id": "1994dff9-b5e5-4e83-a362-a6f6e1baba5c:1",
+      "id": "cef5cb18-c8f2-4f3b-87e4-749c2a055a18:1",
       "kind": "correlation",
       "last": "2026-11-25T07:01:02+00:00",
       "members": [
@@ -23,7 +23,8 @@
               "coverage": "single_line",
               "native_location": {
                 "file": "docs/examples/forensic/access.log",
-                "line": 1
+                "line": 1,
+                "source_index": 0
               },
               "source_refs": [
                 {
@@ -138,7 +139,8 @@
               "coverage": "single_line",
               "native_location": {
                 "file": "docs/examples/forensic/access.log",
-                "line": 2
+                "line": 2,
+                "source_index": 0
               },
               "source_refs": [
                 {
@@ -253,7 +255,8 @@
               "coverage": "single_line",
               "native_location": {
                 "file": "docs/examples/forensic/access.log",
-                "line": 3
+                "line": 3,
+                "source_index": 0
               },
               "source_refs": [
                 {
@@ -397,16 +400,16 @@
           "id": "synthetic-example-acquisition",
           "status": "supplied"
         },
-        "run_id": "1994dff9-b5e5-4e83-a362-a6f6e1baba5c"
+        "run_id": "cef5cb18-c8f2-4f3b-87e4-749c2a055a18"
       }
     }
   ],
   "run": {
-    "cargo_lock_sha256": "2f4e01bb00a871c531c7e64b882504738ad425a13fab12a656d61b29ee0254d2",
-    "completed_at": "2026-11-27T01:31:07.005982600+00:00",
+    "cargo_lock_sha256": "4e773c0a6c683f3992143facb9a4da4fc64337cc8bd7bdfa4f8d523294e0125b",
+    "completed_at": "2026-11-30T05:15:45.989743285+00:00",
     "correlation_hits_skipped_missing_group_by": 0,
-    "executable_sha256": "a00a2ace8df3a9b0ce6c5a8c76b82b02cdd9d3e32a280520726c399016efdb67",
-    "id": "1994dff9-b5e5-4e83-a362-a6f6e1baba5c",
+    "executable_sha256": "d67a6f4a121279139067c72541f45a01ba97fc7b9089e036a7898d7cd5a676aa",
+    "id": "cef5cb18-c8f2-4f3b-87e4-749c2a055a18",
     "loaded_correlations": [
       {
         "base_rules": [
@@ -497,7 +500,7 @@
       "working_directory": "/example/iwatobi"
     },
     "sigma_dependency": "sigma-rust v0.7.2",
-    "started_at": "2026-11-27T01:31:06.997898700+00:00",
+    "started_at": "2026-11-30T05:15:45.989285077+00:00",
     "tool": "iwatobi",
     "version": "1.0.0"
   },
@@ -515,10 +518,11 @@
       "format": "access",
       "input_path": "docs/examples/forensic/access.log",
       "integrity": "unchanged_before_after",
-      "mtime": "2026-11-27T01:29:58.765451400+00:00",
+      "mtime": "2026-11-30T04:48:51.010182765+00:00",
       "read_error": null,
       "sha256": "bc1900865712d1fe1b0dd97c3f29bb2db2af356b796a78e56ea5f292590e2741",
-      "skipped": null
+      "skipped": null,
+      "source_index": 0
     }
   ],
   "uac": {

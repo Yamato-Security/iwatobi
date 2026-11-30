@@ -15,7 +15,7 @@
 
 use crate::correlate::{BaseHit, make_base_hit};
 use crate::event::ParsedEvent;
-use crate::input::{self, ScanTarget, SkipReason};
+use crate::input::{self, HitSource, ScanTarget, SkipReason};
 use crate::parsers::layout::FormatRegistry;
 use crate::parsers::{self, FileFormat, ParseContext, TzAssumption};
 use crate::rules::RuleSet;
@@ -29,7 +29,7 @@ pub struct Detection {
     pub event: ParsedEvent,
     /// Index into `RuleSet::rules`.
     pub rule_index: usize,
-    pub file: Arc<str>,
+    pub file: Arc<HitSource>,
     pub line: usize,
 }
 
@@ -52,6 +52,7 @@ impl TimeFilter {
 
 #[derive(Clone, Debug)]
 pub struct ScanOptions {
+    pub retain_members: bool,
     pub tz: TzAssumption,
     pub hostname_hint: Option<String>,
     pub time_filter: TimeFilter,
@@ -75,7 +76,12 @@ pub struct ScanResult {
 }
 
 /// Scan one file (or stream) against the rule set.
-pub fn scan_target(target: &ScanTarget, ruleset: &RuleSet, opts: &ScanOptions) -> ScanResult {
+pub fn scan_target(
+    target: &ScanTarget,
+    source_index: usize,
+    ruleset: &RuleSet,
+    opts: &ScanOptions,
+) -> ScanResult {
     let mut result = ScanResult::default();
     if let Some(reason) = input::quick_skip_reason(&target.path) {
         result.skipped = Some(reason);
@@ -131,7 +137,15 @@ pub fn scan_target(target: &ScanTarget, ruleset: &RuleSet, opts: &ScanOptions) -
             None
         }
     });
-    scan_lines(lines, &format, ctx, target, ruleset, opts, &mut result);
+    scan_lines(
+        lines,
+        &format,
+        ctx,
+        source_index,
+        ruleset,
+        opts,
+        &mut result,
+    );
     result.read_error = read_error;
     result
 }
@@ -141,12 +155,15 @@ pub fn scan_lines<I: Iterator<Item = String>>(
     lines: I,
     format: &FileFormat,
     ctx: ParseContext,
-    target: &ScanTarget,
+    source_index: usize,
     ruleset: &RuleSet,
     opts: &ScanOptions,
     result: &mut ScanResult,
 ) {
-    let file: Arc<str> = Arc::from(target.display_name.as_str());
+    let file = Arc::new(HitSource {
+        display_name: ctx.display_name.clone(),
+        index: source_index,
+    });
     let mut parser = parsers::parser_for(format, ctx);
     result.summary.files_scanned = 1;
     *result.summary.formats.entry(format.name()).or_default() += 1;
@@ -182,6 +199,7 @@ pub fn scan_lines<I: Iterator<Item = String>>(
                 });
             }
         }
+        let mut native = None;
         for (ci, corr) in ruleset.correlations.iter().enumerate() {
             for (bi, base) in corr.base_rules.iter().enumerate() {
                 if !(base.logsource.matches_any(&event.tags) && base.rule.is_match(&sigma_event)) {
@@ -191,10 +209,20 @@ pub fn scan_lines<I: Iterator<Item = String>>(
                 hit = true;
                 // Only an event with a time can take part in a time window.
                 let Some(ts) = ts_utc else { continue };
-                let summary = format!("{} ({}:{})", base.meta.title, file, line);
-                let mut base_hit = make_base_hit(corr, ci, bi, &sigma_event, &event, ts, summary);
-                base_hit.file = file.clone();
-                base_hit.line = line;
+                let mut base_hit = make_base_hit(
+                    corr,
+                    ci,
+                    bi,
+                    &sigma_event,
+                    &event,
+                    ts,
+                    (Arc::clone(&file), line),
+                );
+                if opts.retain_members {
+                    base_hit.native = Some(Arc::clone(
+                        native.get_or_insert_with(|| Arc::new(event.clone())),
+                    ));
+                }
                 result.base_hits.push(base_hit);
             }
         }
@@ -224,6 +252,5 @@ pub fn scan_lines<I: Iterator<Item = String>>(
     if let Some(event) = parser.finish() {
         handle(event, pending_start.unwrap_or(1));
     }
-    drop(handle);
     result.mixed_zone_sources = saw_zoned && saw_naive;
 }

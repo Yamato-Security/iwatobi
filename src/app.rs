@@ -34,7 +34,8 @@ use chrono::{DateTime, Utc};
 use indicatif::{ProgressBar, ProgressDrawTarget};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -73,13 +74,18 @@ pub fn run(opts: &TimelineOptions) -> i32 {
         );
         return 1;
     }
-    if let Some(out) = &opts.output.output
-        && !opts.output.clobber
-    {
-        let existing: Vec<String> = resolve_output_targets(out, &opts.output.output_types)
-            .into_iter()
-            .filter(|(_, p)| p.exists())
-            .map(|(_, p)| p.display().to_string())
+    let output_paths: Vec<_> = opts
+        .output
+        .output
+        .iter()
+        .flat_map(|out| resolve_output_targets(out, &opts.output.output_types))
+        .map(|(_, path)| path)
+        .collect();
+    if !opts.output.clobber {
+        let existing: Vec<_> = output_paths
+            .iter()
+            .filter(|p| p.exists())
+            .map(|p| p.display().to_string())
             .collect();
         if !existing.is_empty() {
             error_msg(
@@ -135,13 +141,14 @@ pub fn run(opts: &TimelineOptions) -> i32 {
     };
 
     // --- custom log formats --------------------------------------------------------------
-    let custom_formats = match load_custom_formats(opts.input.custom_formats.as_deref()) {
-        Ok(r) => Arc::new(r),
-        Err(e) => {
-            error_msg(no_color, &e);
-            return 1;
-        }
-    };
+    let (custom_formats, custom_formats_text) =
+        match load_custom_formats(opts.input.custom_formats.as_deref()) {
+            Ok((r, text)) => (Arc::new(r), text),
+            Err(e) => {
+                error_msg(no_color, &e);
+                return 1;
+            }
+        };
     let forced_format = match &opts.input.log_format {
         None => None,
         Some(name) => match LogFormat::from_name(name)
@@ -185,6 +192,17 @@ pub fn run(opts: &TimelineOptions) -> i32 {
         exclude_status: lower(&opts.filter.exclude_status),
         include_tag: lower(&opts.filter.include_tag),
         exclude_tag: lower(&opts.filter.exclude_tag),
+    };
+    let rule_inventory = if opts.output.forensic_output.is_some() {
+        match crate::forensic::rule_inventory(&rules_path) {
+            Ok(r) => r,
+            Err(e) => {
+                error_msg(no_color, &e.to_string());
+                return 1;
+            }
+        }
+    } else {
+        BTreeMap::new()
     };
     let ruleset = rules::load_rules(&rules_path, &filters);
     print_rule_stats(&ruleset, no_color);
@@ -286,36 +304,52 @@ pub fn run(opts: &TimelineOptions) -> i32 {
     } else if let Some(d) = &opts.input.directory {
         targets = input::enumerate(d, forced_format.clone());
     }
-    if let Some(out) = &opts.output.output {
-        let outputs: Vec<std::path::PathBuf> =
-            resolve_output_targets(out, &opts.output.output_types)
-                .into_iter()
-                .map(|(_, p)| absolute(&p))
-                .collect();
-        if opts.input.filepath.is_some()
-            && targets.iter().any(|t| outputs.contains(&absolute(&t.path)))
-        {
-            error_msg(
-                no_color,
-                "The output file is the input file. Please choose a different output file.",
-            );
+    let protected = opts
+        .output
+        .evidence_manifest
+        .iter()
+        .chain(opts.input.custom_formats.iter())
+        .chain(rule_inventory.keys())
+        .map(|p| p.as_path());
+    let checked_outputs = match validate_outputs(&output_paths, opts, &mut targets, protected) {
+        Ok(files) => files,
+        Err(e) => {
+            error_msg(no_color, &e.to_string());
             return 1;
         }
-        targets.retain(|t| {
-            let keep = !outputs.contains(&absolute(&t.path));
-            if !keep {
-                log_warn(&format!(
-                    "Not scanning the output file {}",
-                    t.path.display()
-                ));
-            }
-            keep
-        });
-    }
+    };
     if targets.is_empty() && journal.is_none() {
         error_msg(no_color, "No log files to scan.");
         return 1;
     }
+
+    let forensic = match &opts.output.forensic_output {
+        Some(path) => {
+            let settings = serde_json::json!({"arguments": util::display_arguments(),
+                "working_directory": std::env::current_dir().ok().map(|p| p.display().to_string()), "timezone": tz.to_string(),
+                "local_timezone_requires_same_environment": tz == crate::parsers::TzAssumption::Local,
+                "time_start": time_filter.start.map(|t| t.to_rfc3339()),
+                "time_end": time_filter.end.map(|t| t.to_rfc3339()), "time_bounds": "inclusive",
+                "custom_formats_yaml": custom_formats_text, "rule_filters": format!("{filters:?}"),
+                "rules_loaded": ruleset.stats.loaded, "rules_failed": ruleset.stats.failed,
+                "forced_format": opts.input.log_format});
+            match crate::forensic::Export::new(
+                path,
+                opts.output.evidence_manifest.as_deref(),
+                &targets,
+                &rules_path,
+                rule_inventory,
+                settings,
+            ) {
+                Ok(e) => Some(e),
+                Err(e) => {
+                    error_msg(no_color, &e.to_string());
+                    return 1;
+                }
+            }
+        }
+        None => None,
+    };
 
     // --- writers -------------------------------------------------------------------------------
     let writers = match Writers::new(
@@ -325,6 +359,7 @@ pub fn run(opts: &TimelineOptions) -> i32 {
         &file_profile,
         no_color,
         opts.output.sort,
+        checked_outputs,
     ) {
         Ok(w) => w,
         Err(e) => fatal_error(no_color, &e),
@@ -363,12 +398,15 @@ pub fn run(opts: &TimelineOptions) -> i32 {
 
     // --- scan ------------------------------------------------------------------------------------
     let scan_opts = ScanOptions {
+        retain_members: forensic.is_some(),
         tz,
         hostname_hint,
         time_filter,
         custom_formats,
     };
+    let forensic_sources = forensic.as_ref().map(|export| Arc::clone(&export.sources));
     let state = Arc::new(Mutex::new(ScanState {
+        forensic,
         writers,
         summary: Summary::default(),
         base_hits: Vec::new(),
@@ -397,20 +435,29 @@ pub fn run(opts: &TimelineOptions) -> i32 {
         util::p(None, "", true);
         progress_bar(targets.len() + usize::from(journal.is_some()), no_color)
     });
-    targets.par_iter().for_each(|target| {
-        if let Some(b) = &bar {
-            b.set_message(progress_message(&target.path));
-        }
-        let result = scan_target(target, ruleset_ref, &scan_opts);
-        with_bar_suspended(&bar, || {
-            report_file(target, &result, verbose || single_file, no_color)
+    targets
+        .par_iter()
+        .enumerate()
+        .for_each(|(source_index, target)| {
+            if let Some(b) = &bar {
+                b.set_message(progress_message(&target.path));
+            }
+            let result = scan_target(target, source_index, ruleset_ref, &scan_opts);
+            let verification = forensic_sources
+                .as_ref()
+                .map(|sources| sources[source_index].verify(&result));
+            with_bar_suspended(&bar, || {
+                report_file(target, &result, verbose || single_file, no_color)
+            });
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(export), Some(verification)) = (&mut st.forensic, verification) {
+                export.source(source_index, target, &result, verification, ruleset_ref);
+            }
+            consume_result(&mut st, result, ruleset_ref, profile_ref, opts_ref);
+            if let Some(b) = &bar {
+                b.inc(1);
+            }
         });
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        consume_result(&mut st, result, ruleset_ref, profile_ref, opts_ref);
-        if let Some(b) = &bar {
-            b.inc(1);
-        }
-    });
     if let Some(mut child) = journal.take() {
         let target = ScanTarget {
             path: std::path::PathBuf::from("journalctl"),
@@ -445,7 +492,7 @@ pub fn run(opts: &TimelineOptions) -> i32 {
                 input::Lines::new(stdout).map_while(Result::ok),
                 &LogFormat::Syslog.into(),
                 ctx,
-                &target,
+                targets.len(),
                 ruleset_ref,
                 &scan_opts,
                 &mut result,
@@ -504,6 +551,9 @@ pub fn run(opts: &TimelineOptions) -> i32 {
                 continue;
             }
             let members: Vec<&BaseHit> = hit.members.iter().map(|i| &st.base_hits[*i]).collect();
+            if let Some(export) = &mut st.forensic {
+                export.correlation(hit, &members, &ruleset);
+            }
             let row = render_correlation(hit, &members, &corr.meta, &render_profile, &render_opts);
             let date = output::format_timestamp(&hit.timestamp, render_opts.utc);
             st.summary.record(
@@ -518,6 +568,12 @@ pub fn run(opts: &TimelineOptions) -> i32 {
     }
     if let Err(e) = st.writers.finish() {
         fatal_error(no_color, &e);
+    }
+    if let Some(export) = st.forensic.take()
+        && let Err(e) = export.finish(st.summary.correlation_hits_skipped, &ruleset)
+    {
+        error_msg(no_color, &format!("Forensic export failed: {e}"));
+        return 1;
     }
     report_formats(&st, no_color);
     if st.mixed_zone_files > 0 && opts.general.timezone.is_none() {
@@ -546,6 +602,7 @@ pub fn run(opts: &TimelineOptions) -> i32 {
 }
 
 struct ScanState {
+    forensic: Option<crate::forensic::Export>,
     writers: Writers,
     summary: Summary,
     base_hits: Vec<BaseHit>,
@@ -559,6 +616,7 @@ struct ScanState {
 impl ScanState {
     fn empty() -> Self {
         Self {
+            forensic: None,
             writers: Writers::empty(),
             summary: Summary::default(),
             base_hits: Vec::new(),
@@ -606,7 +664,7 @@ fn consume_result(
 }
 
 /// The custom log formats: `--custom-formats FILE`, or `config/custom_log_formats.yaml`.
-fn load_custom_formats(path: Option<&Path>) -> Result<FormatRegistry, String> {
+fn load_custom_formats(path: Option<&Path>) -> Result<(FormatRegistry, String), String> {
     let (text, name) = match path {
         Some(p) => (
             std::fs::read_to_string(p).map_err(|e| {
@@ -622,7 +680,9 @@ fn load_custom_formats(path: Option<&Path>) -> Result<FormatRegistry, String> {
             "config/custom_log_formats.yaml".to_string(),
         ),
     };
-    FormatRegistry::parse(&text).map_err(|e| format!("{name}: {e}"))
+    FormatRegistry::parse(&text)
+        .map(|r| (r, text))
+        .map_err(|e| format!("{name}: {e}"))
 }
 
 /// After the scan: the access log layouts that were detected automatically (so that a wrong
@@ -751,6 +811,128 @@ fn with_bar_suspended<R>(bar: &Option<ProgressBar>, f: impl FnOnce() -> R) -> R 
         Some(b) => b.suspend(f),
         None => f(),
     }
+}
+
+// Unix metadata is enough to identify even an unreadable input. On Windows keep
+// handles to the existing destinations open while comparing volume and file IDs.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(unix)]
+fn metadata_id(m: std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+#[cfg(unix)]
+fn file_id(path: &Path) -> std::io::Result<FileId> {
+    std::fs::metadata(path).map(metadata_id)
+}
+#[cfg(unix)]
+fn open_file_id(file: &File) -> std::io::Result<FileId> {
+    file.metadata().map(metadata_id)
+}
+#[cfg(not(unix))]
+type FileId = same_file::Handle;
+#[cfg(not(unix))]
+fn file_id(path: &Path) -> std::io::Result<FileId> {
+    same_file::Handle::from_path(path)
+}
+
+#[cfg(not(unix))]
+fn open_file_id(file: &File) -> std::io::Result<FileId> {
+    same_file::Handle::from_file(file.try_clone()?)
+}
+
+fn validate_outputs<'a>(
+    paths: &[PathBuf],
+    opts: &TimelineOptions,
+    targets: &mut Vec<ScanTarget>,
+    protected: impl Iterator<Item = &'a Path>,
+) -> std::io::Result<BTreeMap<PathBuf, File>> {
+    use std::io::{Error, ErrorKind};
+    let mut existing = Vec::new();
+    let mut checked = BTreeMap::new();
+    for path in paths {
+        if opts
+            .output
+            .forensic_output
+            .as_ref()
+            .is_some_and(|p| absolute(p) == absolute(path))
+        {
+            return Err(Error::other(
+                "Forensic and native output paths must differ.",
+            ));
+        }
+        // Open without truncation. The writer will use this handle after all inputs pass validation.
+        match OpenOptions::new().write(true).open(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound && !path.is_symlink() => continue,
+            Err(e) => {
+                return Err(Error::other(format!(
+                    "Cannot verify output {}: {e}",
+                    path.display()
+                )));
+            }
+            Ok(file) => {
+                if !opts.output.clobber {
+                    return Err(Error::other(format!(
+                        "Output already exists: {}. Use --clobber to overwrite it.",
+                        path.display()
+                    )));
+                }
+                let id = open_file_id(&file)?;
+                if existing.iter().any(|(_, other)| *other == id) {
+                    return Err(Error::other(format!(
+                        "Multiple output paths refer to the same file: {}",
+                        path.display()
+                    )));
+                }
+                existing.push((absolute(path), id));
+                checked.insert(path.clone(), file);
+            }
+        }
+    }
+    if existing.is_empty() {
+        return Ok(checked);
+    }
+    let collision = |path: &Path| -> std::io::Result<Option<&PathBuf>> {
+        let id = file_id(path)
+            .map_err(|e| Error::other(format!("Cannot verify input {}: {e}", path.display())))?;
+        Ok(existing
+            .iter()
+            .find(|(_, other)| *other == id)
+            .map(|(p, _)| p))
+    };
+    for input in protected {
+        if let Some(output) = collision(input)? {
+            return Err(Error::other(format!(
+                "Output {} would overwrite input {}.",
+                output.display(),
+                input.display()
+            )));
+        }
+    }
+    // In ordinary directory scans the previous output itself is legitimately present.
+    // A different directory entry hard-linked to it is still evidence and must be protected.
+    let skip_existing = opts.input.filepath.is_none() && opts.output.forensic_output.is_none();
+    let mut keep = Vec::with_capacity(targets.len());
+    for target in targets.drain(..) {
+        if let Some(output) = collision(&target.path)? {
+            if skip_existing && absolute(&target.path) == *output {
+                log_warn(&format!(
+                    "Not scanning the output file {}",
+                    target.path.display()
+                ));
+                continue;
+            }
+            return Err(Error::other(format!(
+                "The output file is the input file: {} refers to {}. Please choose a different output file.",
+                output.display(),
+                target.path.display()
+            )));
+        }
+        keep.push(target);
+    }
+    *targets = keep;
+    Ok(checked)
 }
 
 /// An absolute path for comparisons: canonical when the file exists, otherwise the canonical

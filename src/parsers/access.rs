@@ -964,7 +964,7 @@ impl RecordBuilder {
         Taxonomy::from_json(&fields).push_into(&mut ev);
         for (key, value) in fields {
             // The taxonomy owns these names; a record that already uses them was mapped above.
-            if !is_taxonomy_key(&key) && !(self.text_layout && is_mapped_key(&key)) {
+            if !(is_taxonomy_key(&key) || self.text_layout && is_mapped_key(&key)) {
                 // The other numeric taxonomy fields of A2 are numbers even when the log format
                 // quotes them (nginx `escape=json`), so `s-port: 443` matches.
                 let value = match &value {

@@ -22,6 +22,13 @@ use crate::parsers::FileFormat;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+/// Run-local source identity. The display name can be identical for distinct OS paths.
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HitSource {
+    pub display_name: String,
+    pub index: usize,
+}
+
 /// One file (or stream) to scan.
 #[derive(Clone, Debug)]
 pub struct ScanTarget {
@@ -254,7 +261,7 @@ impl<R: Read> Iterator for Lines<R> {
 
 /// One raw line as text: NUL bytes dropped (zero-filled blocks), lossy UTF-8, the newline / CR
 /// removed and, on the first line of a file, a UTF-8 byte order mark.
-fn decode_line(buf: &[u8], first: bool) -> String {
+pub(crate) fn decode_line(buf: &[u8], first: bool) -> String {
     let text = if buf.contains(&0) {
         let clean: Vec<u8> = buf.iter().copied().filter(|b| *b != 0).collect();
         String::from_utf8_lossy(&clean).into_owned()

@@ -390,12 +390,17 @@ pub fn render_detection(
             Placeholder::Details => Cell::Map(field_map(&event.fields, event.timestamp_inferred)),
             Placeholder::RawLine => text(&event.raw),
             Placeholder::LineNumber => Cell::Number(i64::try_from(det.line).unwrap_or(i64::MAX)),
-            Placeholder::LogFile => opt_text(Some(&det.file)),
+            Placeholder::LogFile => opt_text(Some(&det.file.display_name)),
             other => rule_cell(*other, meta, &tags).unwrap_or(Cell::Null),
         })
         .collect();
     Row {
-        sort_key: (time_utc, meta.title.clone(), det.file.to_string(), det.line),
+        sort_key: (
+            time_utc,
+            meta.title.clone(),
+            det.file.display_name.clone(),
+            det.line,
+        ),
         level: meta.level.clone(),
         cells,
     }
@@ -501,8 +506,9 @@ pub fn render_correlation(
 fn member_files(members: &[&BaseHit]) -> Cell {
     let mut files: Vec<String> = Vec::new();
     for m in members {
-        if !m.file.is_empty() && !files.iter().any(|f| f.as_str() == &*m.file) {
-            files.push(sanitize_control_chars(&m.file));
+        let name = &m.file.display_name;
+        if !name.is_empty() && !files.contains(name) {
+            files.push(sanitize_control_chars(name));
         }
     }
     match files.len() {
@@ -780,6 +786,7 @@ impl Writers {
         file_profile: &Profile,
         no_color: bool,
         sort: bool,
+        mut checked_outputs: std::collections::BTreeMap<PathBuf, File>,
     ) -> Result<Writers, String> {
         let mut writers = Writers {
             pending: sort.then(Vec::new),
@@ -806,7 +813,14 @@ impl Writers {
             types
         };
         for (fmt, path) in resolve_output_targets(base, types) {
-            let file = File::create(&path).map_err(|e| write_error(&path, &e))?;
+            let file = match checked_outputs.remove(&path) {
+                Some(file) => {
+                    file.set_len(0).map_err(|e| write_error(&path, &e))?;
+                    file
+                }
+                // A destination that appeared after validation is never overwritten.
+                None => File::create_new(&path).map_err(|e| write_error(&path, &e))?,
+            };
             let buffered = BufWriter::new(file);
             match fmt {
                 OutputFormat::Csv => {
@@ -1004,6 +1018,7 @@ mod tests {
             ],
             falsepositives: vec!["Unknown".to_string()],
             rule_file: "lnx_sshd_susp_ssh.yml".to_string(),
+            source: None,
         }
     }
 
@@ -1011,7 +1026,10 @@ mod tests {
         Detection {
             event,
             rule_index: 0,
-            file: Arc::from("test_files/linux/auth.log"),
+            file: Arc::new(crate::input::HitSource {
+                display_name: "test_files/linux/auth.log".into(),
+                index: 0,
+            }),
             line,
         }
     }
@@ -1425,8 +1443,12 @@ mod tests {
             value_field: None,
             hostname: Some("honeypot".to_string()),
             summary: summary.to_string(),
-            file: std::sync::Arc::from("apache2/access.log"),
+            file: std::sync::Arc::new(crate::input::HitSource {
+                display_name: "apache2/access.log".into(),
+                index: 0,
+            }),
             line: 0,
+            native: None,
         };
         let members = [
             member(
@@ -1794,6 +1816,7 @@ mod tests {
             &verbose(),
             true,
             false,
+            Default::default(),
         )
         .unwrap();
         assert!(!writers.writes_stdout());
@@ -1856,6 +1879,7 @@ mod tests {
             &formula_profile,
             true,
             false,
+            Default::default(),
         )
         .unwrap();
         let mut ev = sshd_event();
@@ -1911,7 +1935,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.csv");
         let p = profiles().remove("minimal").unwrap();
-        let mut writers = Writers::new(Some(&out), &[], &p, &p, true, false).unwrap();
+        let mut writers =
+            Writers::new(Some(&out), &[], &p, &p, true, false, Default::default()).unwrap();
         assert_eq!(writers.paths, vec![out.clone()]);
         writers.finish().unwrap();
         assert_eq!(
@@ -1925,8 +1950,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("sorted.jsonl");
         let p = profiles().remove("standard").unwrap();
-        let mut writers =
-            Writers::new(Some(&out), &[OutputFormat::Jsonl], &p, &p, true, true).unwrap();
+        let mut writers = Writers::new(
+            Some(&out),
+            &[OutputFormat::Jsonl],
+            &p,
+            &p,
+            true,
+            true,
+            Default::default(),
+        )
+        .unwrap();
         let at = |secs: Option<u32>, title: &str, line: usize| {
             let mut ev = sshd_event();
             ev.timestamp = secs.map(|s| utc(2026, 10, 26, 9, 0, s).fixed_offset());
@@ -1965,8 +1998,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("plain.jsonl");
         let p = profiles().remove("minimal").unwrap();
-        let mut writers =
-            Writers::new(Some(&out), &[OutputFormat::Jsonl], &p, &p, true, false).unwrap();
+        let mut writers = Writers::new(
+            Some(&out),
+            &[OutputFormat::Jsonl],
+            &p,
+            &p,
+            true,
+            false,
+            Default::default(),
+        )
+        .unwrap();
         for (secs, title) in [(5u32, "late"), (1, "early")] {
             let mut ev = sshd_event();
             ev.timestamp = Some(utc(2026, 10, 26, 9, 0, secs).fixed_offset());
@@ -2024,6 +2065,7 @@ mod tests {
             &verbose(),
             true,
             false,
+            Default::default(),
         )
         .unwrap();
         assert!(writers.writes_stdout());
@@ -2036,12 +2078,43 @@ mod tests {
     }
 
     #[test]
+    fn output_that_appears_after_validation_cannot_overwrite_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("access.log");
+        let output = dir.path().join("timeline.csv");
+        std::fs::write(&input, b"original log").unwrap();
+        std::fs::hard_link(&input, &output).unwrap();
+        let profile = verbose();
+        // This destination did not exist when validated, so the writer has no checked handle.
+        assert!(
+            Writers::new(
+                Some(&output),
+                &[],
+                &profile,
+                &profile,
+                true,
+                false,
+                Default::default()
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(input).unwrap(), b"original log");
+    }
+
+    #[test]
     fn unwritable_output_path_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("no-such-dir").join("out");
         let p = profiles().remove("minimal").unwrap();
-        let Err(err) = Writers::new(Some(&missing), &[OutputFormat::Csv], &p, &p, true, false)
-        else {
+        let Err(err) = Writers::new(
+            Some(&missing),
+            &[OutputFormat::Csv],
+            &p,
+            &p,
+            true,
+            false,
+            Default::default(),
+        ) else {
             panic!("creating the output in a missing directory must fail");
         };
         assert!(err.starts_with("Cannot write to output file"), "{err}");
@@ -2054,8 +2127,21 @@ mod tests {
         let out = dir.path().join("x.jsonl");
         std::fs::write(&out, "stale\n").unwrap();
         let p = profiles().remove("minimal").unwrap();
-        let mut writers =
-            Writers::new(Some(&out), &[OutputFormat::Jsonl], &p, &p, true, false).unwrap();
+        let mut writers = Writers::new(
+            Some(&out),
+            &[OutputFormat::Jsonl],
+            &p,
+            &p,
+            true,
+            false,
+            [(
+                out.clone(),
+                std::fs::OpenOptions::new().write(true).open(&out).unwrap(),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
         writers.finish().unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
     }

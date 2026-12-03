@@ -565,6 +565,6 @@ Commercial editions may include the same code alongside proprietary additions or
 not be published under the CLA.
 
 Iwatobi is released under the [Reciprocal Public License 1.5](LICENSE) (RPL-1.5) and copyright Shirofune
-Security Co., Ltd. Versions up to 0.1.0 were released under the AGPLv3. The bundled SigmaHQ rules are under
+Security Co., Ltd. The bundled SigmaHQ rules are under
 the [Detection Rule License 1.1](rules/sigma/LICENSE.Detection.Rules.md), and the test logs under the
 licenses listed in [`test_files/README.md`](test_files/README.md).

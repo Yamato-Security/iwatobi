@@ -8,19 +8,7 @@ Describe the relevant tests and any limitations. Do not attach private evidence.
 
 ## Contribution licensing
 
-Read [CONTRIBUTING.md](https://github.com/Yamato-Security/iwatobi/blob/main/CONTRIBUTING.md)
-and the [CLA](https://github.com/Yamato-Security/iwatobi/blob/main/CLA.md).
-The CLA explicitly permits Zachary Mathis and Shirofune Security Co., Ltd. to
-use covered contributions in paid, proprietary, closed-source products and
-services. Your accepted contributions will also remain available in the free,
-open-source community edition. Commercial editions and their proprietary
-additions or subsequent modifications need not be published under the CLA.
-This checklist is not a signature; follow the signing instructions for version
-1.1.
-
-The `cla/required` action checks the [verified signer registry](https://github.com/Yamato-Security/iwatobi/blob/main/.github/cla/signatures.json).
-First-time signatures need maintainer verification and registration before the
-check passes. Existing PRs do not need reopening.
+[Sign the Yamato Security organization CLA](https://cla-assistant.io/Yamato-Security/yamato-security.github.io) or use the [private signing instructions](https://github.com/Yamato-Security/yamato-security.github.io/blob/main/CLA-SIGNING.md). The agreement allows commercial and proprietary licensing and keeps the accepted contribution publicly available in source form. The `cla/required` check uses the [shared registry](https://github.com/Yamato-Security/yamato-security.github.io/blob/main/cla-signatures.json).
 
 - [ ] I have identified all contributors and rights holders, including relevant
       employer or client ownership.

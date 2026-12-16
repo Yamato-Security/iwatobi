@@ -140,6 +140,17 @@ pub fn run(opts: &TimelineOptions) -> i32 {
         },
     };
 
+    if opts.output.timesketch_epoch_for_unknown_time
+        && (!file_profile.has_timesketch_columns()
+            || !opts.output.output_types.contains(&cli::OutputFormat::Csv))
+    {
+        error_msg(
+            no_color,
+            "--timesketch-epoch-for-unknown-time requires CSV output with a Timesketch profile.",
+        );
+        return 1;
+    }
+
     // --- custom log formats --------------------------------------------------------------
     let (custom_formats, custom_formats_text) =
         match load_custom_formats(opts.input.custom_formats.as_deref()) {
@@ -352,7 +363,7 @@ pub fn run(opts: &TimelineOptions) -> i32 {
     };
 
     // --- writers -------------------------------------------------------------------------------
-    let writers = match Writers::new(
+    let mut writers = match Writers::new(
         opts.output.output.as_deref(),
         &opts.output.output_types,
         &stdout_profile,
@@ -364,6 +375,7 @@ pub fn run(opts: &TimelineOptions) -> i32 {
         Ok(w) => w,
         Err(e) => fatal_error(no_color, &e),
     };
+    writers.timesketch_epoch_for_unknown_time = opts.output.timesketch_epoch_for_unknown_time;
     let render_profile = if writers.writes_stdout() {
         stdout_profile.clone()
     } else {
@@ -568,6 +580,17 @@ pub fn run(opts: &TimelineOptions) -> i32 {
     }
     if let Err(e) = st.writers.finish() {
         fatal_error(no_color, &e);
+    }
+    let undated = st.writers.timesketch_undated();
+    if undated > 0 {
+        let warning = if opts.output.timesketch_epoch_for_unknown_time {
+            format!(
+                "Timesketch CSV used the Unix epoch for detections without a timestamp: {undated} (Not a time)."
+            )
+        } else {
+            format!("Timesketch CSV skipped detections without a timestamp: {undated}.")
+        };
+        warn_msg(no_color, &warning);
     }
     if let Some(export) = st.forensic.take()
         && let Err(e) = export.finish(st.summary.correlation_hits_skipped, &ruleset)

@@ -13,14 +13,14 @@
 
 //! Log format detection and the line parsers.
 //!
-//! Every non-blank line of an input file becomes one [`ParsedEvent`]. A line that does not match
-//! its format's entry pattern is a *continuation* event: same tags, `message` = the whole line,
-//! timestamp borrowed from the previous entry (`timestamp_inferred = true`). This is what makes the
-//! untimestamped `sh: 1: wget: not found` lines Apache copies into its error log detectable.
+//! Most formats produce one [`ParsedEvent`] per non-blank line. A log continuation can borrow the
+//! timestamp of the previous entry (`timestamp_inferred = true`), as for shell stderr copied into
+//! the Apache error log. Bash history uses its own timestamp markers to delimit entries.
 
 pub mod access;
 pub mod apache_error;
 pub mod auditd;
+mod bash_history;
 pub mod layout;
 pub mod nginx_error;
 pub mod php;
@@ -58,6 +58,8 @@ pub enum LogFormat {
     PhpFpm,
     /// Linux audit records (`audit.log`, `ausearch -i` output).
     Auditd,
+    /// Bash command history, with or without epoch timestamp markers.
+    BashHistory,
     /// Sysmon for Linux events, one XML document per line without a syslog header.
     SysmonLinux,
 }
@@ -73,6 +75,7 @@ impl LogFormat {
         LogFormat::PhpError,
         LogFormat::PhpFpm,
         LogFormat::Auditd,
+        LogFormat::BashHistory,
         LogFormat::SysmonLinux,
     ];
 
@@ -87,6 +90,7 @@ impl LogFormat {
             LogFormat::PhpError => "php-error",
             LogFormat::PhpFpm => "php-fpm",
             LogFormat::Auditd => "auditd",
+            LogFormat::BashHistory => "bash-history",
             LogFormat::SysmonLinux => "sysmon-linux",
         }
     }
@@ -108,6 +112,7 @@ impl LogFormat {
             LogFormat::PhpError => php::matches_error_entry(line),
             LogFormat::PhpFpm => php::matches_fpm_entry(line),
             LogFormat::Auditd => auditd::matches_entry(line),
+            LogFormat::BashHistory => false, // Selected by path or --log-format.
             LogFormat::SysmonLinux => sysmon_linux::matches_entry(line),
         }
     }
@@ -179,6 +184,10 @@ pub fn path_hints(path: &Path) -> PathHints {
         .collect();
     // strip rotation suffixes: .1, .2.gz, -20261026, .log
     let base = rotation_free_name(&file);
+    if base == ".bash_history" {
+        hints.format = Some(LogFormat::BashHistory);
+        return hints;
+    }
 
     if parents
         .iter()
@@ -408,6 +417,7 @@ fn builtin_parser(format: LogFormat, ctx: ParseContext) -> Box<dyn LineParser> {
         LogFormat::PhpError => Box::new(php::PhpErrorParser::new(ctx)),
         LogFormat::PhpFpm => Box::new(php::PhpFpmParser::new(ctx)),
         LogFormat::Auditd => Box::new(auditd::AuditdParser::new(ctx)),
+        LogFormat::BashHistory => Box::new(bash_history::BashHistoryParser::new(ctx)),
         LogFormat::SysmonLinux => Box::new(sysmon_linux::SysmonLinuxParser::new(ctx)),
     }
 }
@@ -433,6 +443,10 @@ pub fn is_continuation_like(line: &str) -> bool {
 /// lines. Continuation-like lines are left out of the denominator. `None` means "not a log we
 /// parse" and the file is skipped.
 pub fn sniff_format(sample: &[String], hints: &PathHints) -> Option<LogFormat> {
+    // History may contain arbitrary commands that resemble entries of other formats.
+    if hints.format == Some(LogFormat::BashHistory) {
+        return hints.format;
+    }
     let candidates: Vec<&String> = sample
         .iter()
         .filter(|l| !l.trim().is_empty() && !is_continuation_like(l))

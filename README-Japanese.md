@@ -136,7 +136,7 @@ Input:
   -l, --live-analysis       Analyze the local log files that the loaded rules need (/var/log, journalctl)
       --log-format <FORMAT> Force the log format of every input file instead of detecting it: syslog,
                             applog, access, access-json, apache-error, nginx-error, php-error, php-fpm,
-                            or the name of a custom format
+                            auditd, bash-history, sysmon-linux, or the name of a custom format
       --custom-formats <FILE>  Custom log format definitions (default: config/custom_log_formats.yaml)
 
 General Options:
@@ -197,6 +197,16 @@ syslog（RFC 3164）、Apacheのエラーログ、nginxのエラーログ、php-
 時刻、`-U`でUTCです。RFC 3164の行には年もないため、ファイルの更新日時の年を使用し、それでは未来の
 日時になる行は1年前とみなします。
 
+### Bashの履歴
+
+Iwatobiはファイル名で`.bash_history`を認識します。別名の履歴ファイルには`--log-format bash-history`を
+指定します。`-r`で`product: linux`と`service: bash_history`を指定したSigmaルールを読み込めます。
+コマンドは`CommandLine`フィールドに入ります。
+
+Bashのタイムスタンプマーカーは履歴エントリの時刻をUnix秒で記録します。時刻情報がない場合、
+詳細プロファイルのJSONとJSONLにはコマンドと出典とともに`null`が出力されます。
+`-p timesketch-verbose -t csv,jsonl`を指定すると、1回のスキャンで全検知をJSONLに保存し、
+時刻のある検知をTimesketch用CSVに出力できます。
 
 ### Linuxの監査ログとSysmon for Linux
 
@@ -435,13 +445,42 @@ iwatobi dfir-timeline -d originals -r rules -z UTC \
 `Details`には、解析したイベントのすべてのフィールドが主要なものから順に入ります（syslogでは`Proc`、
 `PID`、`Msg`、アクセスログでは`SrcIP`、`Method`、`URI`、`Status`、`Bytes`、`Referer`、`UA`など）。
 CSVとターミナルでは`Key: value ¦ Key: value`の形式で表示し、JSON/JSONLではオブジェクトとして出力します。
-正確な列は`iwatobi list-profiles`で確認できます。Hayabusaのような`Computer`列はありません。syslogの
-ホスト名を表示したい場合は、プロファイルに`%Computer%`を追加してください。
+正確な列は`iwatobi list-profiles`で確認できます。取得できたホスト名を表示するには、カスタム
+プロファイルに`%Computer%`を追加してください。
 
 `LogFile`と`LineNumber`は、イベントが記録された場所を示します。相関ルールのアラートでは、`LogFile`に
 元になったイベントのログファイルを列挙し、`LineNumber`は`-`になります。PHP自身がメッセージ内で報告する
 スクリプトの場所（`... in /var/www/html/index.php on line 12`）はログの場所ではないため、
 `Details`に`PhpFile` / `PhpLine`として表示します。
+
+#### Timesketchへのインポート
+
+検知結果をCSVで出力し、`timeline.csv`をTimesketchのスケッチにタイムラインとしてアップロードします。
+
+```bash
+iwatobi dfir-timeline -d ./evidence/var/log -z UTC -p timesketch-verbose -t csv -o timeline.csv
+```
+
+元のログにタイムゾーン情報がない場合は、ログが記録されたタイムゾーンを`-z`で指定してください。
+どちらのTimesketchプロファイルも必須列の`datetime`、`timestamp_desc`、`message`を出力します。
+`datetime`は`-U`の指定にかかわらず、マイクロ秒精度のUTC時刻をRFC 3339形式で出力します
+（例 `2026-10-24T15:35:38.673000Z`）。`timestamp_desc`には`iwatobi`、`message`にはSigmaルールの
+タイトルが入ります。
+
+- `timesketch-minimal`には`Level`、`Computer`、`LogSource`、`Details`が含まれます。
+- `timesketch-verbose`にはさらに`LogFile`、`LineNumber`、`MitreTactics`、`MitreTags`、`OtherTags`、
+  `RuleFile`、`RuleID`が含まれます。
+
+Timesketch向けのCSVでは、相関ルールのアラートの`LineNumber`など、値がない項目は空欄になります。
+
+Timesketchではイベント時刻が必須です。タイムスタンプのない検知結果はCSV出力から除外され、除外件数が
+警告に表示されます。これらの検知結果はスキャンのサマリーに含まれ、通常のJSONL出力にも保存できます。
+[Timesketchのインポートガイド（英語）](https://timesketch.org/guides/user/import-from-json-csv/)を参照してください。
+
+`--timesketch-epoch-for-unknown-time`を指定すると、時刻が不明な検知結果もTimesketch用CSVに含められます。
+代替値として`1970-01-01T00:00:00.000000Z`を出力し、`timestamp_desc`に`Not a time`を設定します。
+元の時刻がUnixエポックの場合は通常の説明を使用します。Timesketchで代替値を探すときは日付フィルターを
+解除し、`timestamp_desc:"Not a time"`で検索してください。同時に出力したJSONLでは不明な時刻は`null`です。
 
 ## 📏 ルール
 

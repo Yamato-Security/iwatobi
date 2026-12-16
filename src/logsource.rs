@@ -61,6 +61,7 @@ impl LogSourceTag {
     pub const LINUX_GUACAMOLE: Self = Self::linux("guacamole");
     // Linux audit daemon records (`/var/log/audit/audit.log`)
     pub const LINUX_AUDITD: Self = Self::linux("auditd");
+    pub const LINUX_BASH_HISTORY: Self = Self::linux("bash_history");
     // Sysmon for Linux: the service, and the Sigma category of each event ID
     pub const LINUX_SYSMON: Self = Self::linux("sysmon");
     pub const LINUX_PROCESS_CREATION: Self = Self::linux_category("process_creation");
@@ -112,6 +113,7 @@ pub const SUPPORTED_TAGS: &[LogSourceTag] = &[
     LogSourceTag::LINUX_CLAMAV,
     LogSourceTag::LINUX_GUACAMOLE,
     LogSourceTag::LINUX_AUDITD,
+    LogSourceTag::LINUX_BASH_HISTORY,
     LogSourceTag::LINUX_SYSMON,
     LogSourceTag::LINUX_PROCESS_CREATION,
     LogSourceTag::LINUX_NETWORK_CONNECTION,

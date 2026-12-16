@@ -135,7 +135,7 @@ Input:
   -l, --live-analysis       Analyze the local log files that the loaded rules need (/var/log, journalctl)
       --log-format <FORMAT> Force the log format of every input file instead of detecting it: syslog,
                             applog, access, access-json, apache-error, nginx-error, php-error, php-fpm,
-                            or the name of a custom format
+                            auditd, bash-history, sysmon-linux, or the name of a custom format
       --custom-formats <FILE>  Custom log format definitions (default: config/custom_log_formats.yaml)
 
 General Options:
@@ -193,6 +193,17 @@ Access logs, ISO syslog lines and PHP error log lines with a zone token (`[24-Oc
 carry their own zone and are used as written; PHP lines without one are read with `-z` too.
 Output is local time by default, UTC with `-U`. RFC 3164 lines also lack a year: the year of the
 file's modification time is assumed, minus one for lines that would otherwise be in the future.
+
+### Bash history
+
+Iwatobi recognizes `.bash_history` by filename. For a history file with a different name, use
+`--log-format bash-history`. Supply Sigma rules with `product: linux` and `service: bash_history`
+using `-r`. The command is available as `CommandLine`.
+
+A Bash timestamp marker records the time of its history entry in Unix seconds. For entries without
+a timestamp, JSON and JSONL preserve a null time alongside the command and source location in the
+verbose profile. A single scan with `-p timesketch-verbose -t csv,jsonl` keeps those detections in
+JSONL and exports the dated detections to Timesketch CSV.
 
 ### Linux audit logs and Sysmon for Linux
 
@@ -431,13 +442,43 @@ Start with the runnable [synthetic example](docs/examples/forensic/README.md), i
 `Details` holds every parsed field of the event, the main ones first (`Proc`, `PID`, `Msg` for
 syslog; `SrcIP`, `Method`, `URI`, `Status`, `Bytes`, `Referer`, `UA` for access logs; ...). In
 CSV and on the terminal it is rendered as `Key: value ¦ Key: value`; in JSON/JSONL it is an
-object. Run `iwatobi list-profiles` to see the exact columns. There is no `Computer` column as in
-Hayabusa: a syslog host name can be shown by adding `%Computer%` to a profile.
+object. Run `iwatobi list-profiles` to see the exact columns. Add `%Computer%` to a custom profile
+to include the host name when available.
 
 `LogFile` and `LineNumber` say where the event was logged. For a correlation alert, `LogFile` lists
 the files its events came from and `LineNumber` is `-`. The script location that PHP itself
 reports (`... in /var/www/html/index.php on line 12`) is not a log location: it is shown in
 `Details` as `PhpFile` / `PhpLine`.
+
+#### Import into Timesketch
+
+Export the detections to CSV and upload `timeline.csv` as a timeline in the sketch.
+
+```bash
+iwatobi dfir-timeline -d ./evidence/var/log -z UTC -p timesketch-verbose -t csv -o timeline.csv
+```
+
+For source logs without timezone information, set `-z` to the timezone in which they were written.
+Both Timesketch profiles write the required `datetime`, `timestamp_desc`, and `message` columns.
+`datetime` is always RFC 3339 in UTC with microseconds, regardless of `-U`
+(`2026-10-24T15:35:38.673000Z`, for example). `timestamp_desc` is `iwatobi`, and `message` is the
+Sigma rule title.
+
+- `timesketch-minimal` includes `Level`, `Computer`, `LogSource`, and `Details`.
+- `timesketch-verbose` also includes `LogFile`, `LineNumber`, `MitreTactics`, `MitreTags`, `OtherTags`,
+  `RuleFile`, and `RuleID`.
+
+Timesketch CSV leaves unavailable values blank, including `LineNumber` for correlation alerts.
+
+Timesketch requires an event time. The CSV export skips detections without a timestamp and reports
+the number skipped in a warning. The scan summary still counts these detections, and a standard
+JSONL export can retain them. See the [Timesketch import guide](https://timesketch.org/guides/user/import-from-json-csv/).
+
+Add `--timesketch-epoch-for-unknown-time` to include undated detections in the Timesketch CSV.
+It writes `1970-01-01T00:00:00.000000Z` as a placeholder and labels it `Not a time` in
+`timestamp_desc`. A real epoch timestamp keeps its usual description. In Timesketch, clear any
+date filter and search for `timestamp_desc:"Not a time"` to find the placeholders. A companion
+JSONL export still writes missing timestamps as `null`.
 
 ## 📏 Rules
 

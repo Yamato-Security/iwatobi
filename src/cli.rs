@@ -162,7 +162,7 @@ pub struct InputOption {
     pub live_analysis: bool,
 
     /// Force the log format of every input file instead of detecting it: syslog, applog, access,
-    /// access-json, apache-error, nginx-error, php-error, php-fpm, auditd, sysmon-linux, or the
+    /// access-json, apache-error, nginx-error, php-error, php-fpm, auditd, bash-history, sysmon-linux, or the
     /// name of a custom format
     #[arg(help_heading = Some("Input"), long = "log-format", value_name = "FORMAT", display_order = 103)]
     pub log_format: Option<String>,
@@ -244,6 +244,10 @@ pub struct OutputOption {
     /// Sort events before output (warning: this uses much more memory!)
     #[arg(help_heading = Some("Output"), short = 's', long = "sort", display_order = 304)]
     pub sort: bool,
+
+    /// Include undated detections in Timesketch CSV at the Unix epoch, labeled 'Not a time'
+    #[arg(help_heading = Some("Output"), long, requires = "output", display_order = 307)]
+    pub timesketch_epoch_for_unknown_time: bool,
 
     /// Do not display the results summary
     #[arg(help_heading = Some("Display Settings"), short = 'N', long = "no-summary", display_order = 401)]

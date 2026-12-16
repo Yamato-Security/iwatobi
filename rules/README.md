@@ -21,6 +21,7 @@ A rule is loaded when its `logsource` can be satisfied by one of the log formats
 | `product: php`, `service: error_log` | PHP error log, and PHP messages inside the Apache error log |
 | `product: php`, `service: fpm` | php-fpm log |
 | `product: linux`, `service: auditd` | Linux audit records: `audit.log` (raw and ENRICHED), `ausearch -i` output, records forwarded by `audisp-syslog` |
+| `product: linux`, `service: bash_history` | Bash history entries with or without a timestamp. The command text is in `CommandLine`. |
 | `product: linux`, `category: process_creation`, `network_connection`, `file_event`, `file_delete`, `process_termination`, `raw_access_thread` (and `service: sysmon`) | Sysmon for Linux events (event IDs 1, 3, 11, 23, 5, 9) in syslog, the journal, or one XML event per line |
 
 Rules for other sources (Windows, cloud services, web proxies, ...) are skipped at load time and

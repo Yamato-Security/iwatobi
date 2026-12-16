@@ -618,13 +618,330 @@ fn help_lists_the_commands() {
 }
 
 #[test]
-fn list_profiles_prints_the_four_profiles() {
+fn list_profiles_prints_the_builtin_profiles() {
     let r = run(&["list-profiles", "-q", "-K"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
-    for p in ["minimal:", "standard:", "verbose:", "super-verbose:"] {
-        assert!(r.stdout.contains(p), "missing {p} in\n{}", r.stdout);
+    for p in [
+        "minimal:",
+        "standard:",
+        "verbose:",
+        "super-verbose:",
+        "timesketch-minimal:",
+        "timesketch-verbose:",
+    ] {
+        assert!(
+            r.stdout.lines().any(|line| line.starts_with(p)),
+            "missing {p} in\n{}",
+            r.stdout
+        );
     }
     assert!(!r.stdout.contains("all-field-info"), "{}", r.stdout);
+}
+
+#[test]
+fn timesketch_minimal_csv_normalizes_explicit_offsets_to_utc() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("timesketch.csv");
+    let r = run(&[
+        "dfir-timeline",
+        "-f",
+        "test_files/linux/rsyslog-iso.log",
+        "-p",
+        "timesketch-minimal",
+        "-o",
+        out.to_str().unwrap(),
+        "-q",
+        "-K",
+        "-Q",
+    ]);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    let mut csv = csv::Reader::from_path(out).unwrap();
+    assert_eq!(
+        csv.headers().unwrap().iter().collect::<Vec<_>>(),
+        [
+            "datetime",
+            "timestamp_desc",
+            "message",
+            "Level",
+            "Computer",
+            "LogSource",
+            "Details",
+        ]
+    );
+    let row = csv
+        .records()
+        .map(Result::unwrap)
+        .find(|row| row.get(2) == Some(CRONTAB))
+        .expect("crontab detection");
+    assert_eq!(&row[0], "2026-10-26T08:40:40.123456Z");
+    assert_eq!(&row[1], "iwatobi");
+    assert_eq!(&row[4], "kali-linux-2025-2");
+    assert_eq!(&row[5], "linux/cron");
+    assert!(row[6].contains("(user) REPLACE (user)"));
+}
+
+#[test]
+fn timesketch_verbose_csv_exports_correlations_and_skips_undated_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("logs");
+    std::fs::create_dir(&input).unwrap();
+    for (source, name) in [
+        ("docs/examples/forensic/access.log", "access.log"),
+        ("test_files/linux/rsyslog-iso.log", "rsyslog-iso.log"),
+        (
+            "test_files/php2shell/apache2/apache-stderr-segment.log",
+            "apache-stderr-segment.log",
+        ),
+    ] {
+        std::fs::copy(repo().join(source), input.join(name)).unwrap();
+    }
+    let out = dir.path().join("timesketch.csv");
+    let r = run(&[
+        "dfir-timeline",
+        "-d",
+        input.to_str().unwrap(),
+        "-p",
+        "timesketch-verbose",
+        "-o",
+        out.to_str().unwrap(),
+        "-t",
+        "csv,jsonl",
+        "-s",
+        "-q",
+        "-K",
+        "-Q",
+        "-N",
+    ]);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(
+        r.stdout
+            .contains("Timesketch CSV skipped detections without a timestamp: 3."),
+        "{}",
+        r.stdout
+    );
+
+    let mut csv = csv::Reader::from_path(&out).unwrap();
+    let headers = csv.headers().unwrap().clone();
+    assert_eq!(
+        headers.iter().take(3).collect::<Vec<_>>(),
+        ["datetime", "timestamp_desc", "message"]
+    );
+    for column in [
+        "Level",
+        "Computer",
+        "LogSource",
+        "Details",
+        "LogFile",
+        "LineNumber",
+        "MitreTactics",
+        "MitreTags",
+        "OtherTags",
+        "RuleFile",
+        "RuleID",
+    ] {
+        assert!(headers.iter().any(|h| h == column), "missing {column}");
+    }
+    let rows = csv
+        .deserialize::<BTreeMap<String, String>>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(rows.iter().all(|row| row["message"] != SHELL));
+    let correlation = rows
+        .iter()
+        .find(|row| row["message"] == RAPID_POST)
+        .expect("rapid POST correlation");
+    assert_eq!(correlation["datetime"], "2026-11-25T07:01:02.000000Z");
+    assert_eq!(correlation["timestamp_desc"], "iwatobi");
+    assert_eq!(correlation["LogSource"], "correlation");
+    assert_eq!(correlation["LineNumber"], "");
+    assert!(
+        rows.iter()
+            .any(|row| row["LineNumber"].parse::<usize>().is_ok())
+    );
+    assert!(correlation["LogFile"].ends_with("access.log"));
+    assert!(correlation["MitreTags"].contains("T1190"));
+
+    let jsonl = std::fs::read_to_string(out.with_extension("jsonl")).unwrap();
+    let undated = jsonl
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["message"] == SHELL)
+        .collect::<Vec<_>>();
+    assert_eq!(undated.len(), 3);
+    assert!(
+        undated
+            .iter()
+            .all(|row| row.get("datetime") == Some(&Value::Null))
+    );
+}
+
+#[test]
+fn bash_history_keeps_undated_commands_and_exports_to_timesketch() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::write(
+        logs.join(".bash_history"),
+        concat!(
+            "echo iwatobi-history-test prefix\n",
+            "#1800000001\n",
+            "for word in example; do\n",
+            "  echo iwatobi-history-test multiline\n",
+            "done\n",
+            "#0\n",
+            "echo iwatobi-history-test real epoch\n",
+            "#9999999999999999999999\n",
+            "echo iwatobi-history-test malformed marker\n",
+            "#1800000003\n",
+        ),
+    )
+    .unwrap();
+    let unmarked = logs.join("helper.sh");
+    std::fs::write(
+        &unmarked,
+        "echo iwatobi-history-test plain\necho iwatobi-history-test second plain\n",
+    )
+    .unwrap();
+    let rule = dir.path().join("rule.yml");
+    std::fs::write(
+        &rule,
+        "title: Bash history integration test
+logsource:
+  product: linux
+  service: bash_history
+detection:
+  selection:
+    CommandLine|contains: iwatobi-history-test
+  condition: selection
+level: medium
+",
+    )
+    .unwrap();
+    let rule = rule.to_str().unwrap();
+    let out = dir.path().join("timesketch.csv");
+    let mut args = vec![
+        "dfir-timeline",
+        "-d",
+        logs.to_str().unwrap(),
+        "-r",
+        rule,
+        "-z",
+        "Asia/Tokyo",
+        "-p",
+        "timesketch-verbose",
+        "-o",
+        out.to_str().unwrap(),
+        "-t",
+        "csv,jsonl",
+        "-q",
+        "-K",
+        "-Q",
+        "-N",
+    ];
+    let r = run(&args);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("without a timestamp: 2."), "{}", r.stdout);
+    let csv_rows = csv::Reader::from_path(&out)
+        .unwrap()
+        .records()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(csv_rows.len(), 2);
+    assert_eq!(&csv_rows[0][0], "2027-01-15T08:00:01.000000Z");
+    const EPOCH: &str = "1970-01-01T00:00:00.000000Z";
+    assert_eq!(&csv_rows[1][0], EPOCH);
+    assert_eq!(&csv_rows[1][1], "iwatobi");
+
+    let jsonl = std::fs::read_to_string(out.with_extension("jsonl")).unwrap();
+    let rows = jsonl
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 4);
+    for (row, line) in rows.iter().zip([1, 3, 7, 9]) {
+        assert_eq!(row["LineNumber"], line);
+        assert_eq!(row["LogSource"], "linux/bash_history");
+        assert!(row["LogFile"].as_str().unwrap().ends_with(".bash_history"));
+    }
+    assert_eq!(rows[0]["datetime"], Value::Null);
+    assert_eq!(rows[1]["datetime"], &csv_rows[0][0]);
+    assert_eq!(rows[2]["datetime"], &csv_rows[1][0]);
+    assert_eq!(rows[3]["datetime"], Value::Null);
+    let multiline = rows[1]["Details"]["CommandLine"].as_str().unwrap();
+    assert!(multiline.starts_with("for word in example; do"));
+    assert!(multiline.ends_with("done"));
+
+    args.extend(["-C", "--timesketch-epoch-for-unknown-time"]);
+    let r = run(&args);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    let csv_rows = csv::Reader::from_path(&out)
+        .unwrap()
+        .records()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let time_columns: Vec<_> = csv_rows.iter().map(|row| (&row[0], &row[1])).collect();
+    assert_eq!(
+        time_columns,
+        [
+            (EPOCH, "Not a time"),
+            ("2027-01-15T08:00:01.000000Z", "iwatobi"),
+            (EPOCH, "iwatobi"),
+            (EPOCH, "Not a time"),
+        ]
+    );
+    assert_eq!(rows[0]["timestamp_desc"], "iwatobi");
+    assert_eq!(
+        std::fs::read_to_string(out.with_extension("jsonl")).unwrap(),
+        jsonl
+    );
+
+    let (_, rows) = scan_jsonl(
+        "-f",
+        unmarked.to_str().unwrap(),
+        &[
+            "-r",
+            rule,
+            "--log-format",
+            "bash-history",
+            "-p",
+            "super-verbose",
+        ],
+    );
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["Timestamp"].is_null()));
+    assert_eq!(rows[0]["RawLine"], "echo iwatobi-history-test plain");
+    assert_eq!(rows[1]["LineNumber"], 2);
+}
+
+#[test]
+fn timesketch_epoch_for_unknown_time_requires_a_timesketch_csv_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("output");
+    let out_name = out.to_str().unwrap();
+    let base = [
+        "dfir-timeline",
+        "-f",
+        "test_files/linux/rsyslog-iso.log",
+        "--timesketch-epoch-for-unknown-time",
+        "-q",
+        "-K",
+        "-Q",
+    ];
+    for options in [
+        ["-p", "timesketch-minimal"].as_slice(),
+        &["-o", out_name, "-p", "verbose", "-t", "csv"],
+        &["-o", out_name, "-p", "timesketch-verbose", "-t", "jsonl"],
+    ] {
+        let r = run(&[&base[..], options].concat());
+        assert_ne!(r.code, 0, "{options:?}\n{}\n{}", r.stdout, r.stderr);
+        let diagnostic = format!("{}\n{}", r.stdout, r.stderr);
+        assert!(
+            diagnostic.contains("--timesketch-epoch-for-unknown-time"),
+            "{diagnostic}"
+        );
+    }
+    assert!(!out.with_extension("csv").exists());
+    assert!(!out.with_extension("jsonl").exists());
 }
 
 #[test]
@@ -1724,7 +2041,9 @@ fn bad_custom_formats_and_unknown_format_names_are_errors() {
     let out = format!("{}{}", r.stdout, r.stderr);
     assert!(out.contains("'nosuch' is not a log format"), "{out}");
     assert!(
-        out.contains("php-fpm, auditd, sysmon-linux, shop-nginx, intranet-apache, vpnd"),
+        out.contains(
+            "php-fpm, auditd, bash-history, sysmon-linux, shop-nginx, intranet-apache, vpnd"
+        ),
         "{out}"
     );
 }

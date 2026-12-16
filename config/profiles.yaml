@@ -5,9 +5,11 @@
 #
 # Available placeholders:
 #   %Timestamp%        event time (local time, or UTC with -U)
+#   %TimestampIso8601% event time in RFC 3339 UTC with microsecond precision
+#   %Iwatobi%          the fixed text iwatobi
 #   %RuleTitle%        Sigma rule title
 #   %Level%            Sigma rule level
-#   %Computer%         hostname from the log line, or the local hostname in live analysis (not in the default profiles)
+#   %Computer%         hostname from the log line, or the local hostname in live analysis
 #   %LogSource%        the log source the event was classified as (ex: linux/sshd, webserver, apache, php/error_log)
 #   %Details%          every parsed field of the event, the main ones first (ex: Proc, PID, Msg for syslog)
 #   %RawLine%          the original log line
@@ -77,6 +79,33 @@ super-verbose:
     Description: "%Description%"
     References: "%References%"
     FalsePositives: "%FalsePositives%"
+    RuleFile: "%RuleFile%"
+    RuleID: "%RuleID%"
+    LogFile: "%LogFile%"
+
+# Timesketch requires datetime, timestamp_desc and message. Keep the detection details searchable.
+timesketch-minimal:
+    datetime: "%TimestampIso8601%"
+    timestamp_desc: "%Iwatobi%"
+    message: "%RuleTitle%"
+    Level: "%Level%"
+    Computer: "%Computer%"
+    LogSource: "%LogSource%"
+    Details: "%Details%"
+
+# Timesketch export with log locations and Sigma rule metadata.
+timesketch-verbose:
+    datetime: "%TimestampIso8601%"
+    timestamp_desc: "%Iwatobi%"
+    message: "%RuleTitle%"
+    Level: "%Level%"
+    Computer: "%Computer%"
+    LogSource: "%LogSource%"
+    MitreTactics: "%MitreTactics%"
+    MitreTags: "%MitreTags%"
+    OtherTags: "%OtherTags%"
+    LineNumber: "%LineNumber%"
+    Details: "%Details%"
     RuleFile: "%RuleFile%"
     RuleID: "%RuleID%"
     LogFile: "%LogFile%"

@@ -30,7 +30,7 @@ use crate::detect::Detection;
 use crate::event::FieldValue;
 use crate::rules::RuleMeta;
 use crate::util::{sanitize_control_chars, sanitize_csv_field};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use serde_json::Value as JsonValue;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -66,6 +66,8 @@ static TACTIC_TABLE: LazyLock<TacticTable> = LazyLock::new(|| {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placeholder {
     Timestamp,
+    TimestampIso8601,
+    Iwatobi,
     RuleTitle,
     Level,
     Computer,
@@ -94,6 +96,8 @@ impl Placeholder {
         let name = spec.trim().trim_matches('%');
         Some(match name {
             "Timestamp" => Placeholder::Timestamp,
+            "TimestampIso8601" => Placeholder::TimestampIso8601,
+            "Iwatobi" => Placeholder::Iwatobi,
             "RuleTitle" => Placeholder::RuleTitle,
             "Level" => Placeholder::Level,
             "Computer" => Placeholder::Computer,
@@ -134,6 +138,15 @@ impl Profile {
     /// The column names, in order (the CSV header and the JSON keys).
     pub fn column_names(&self) -> Vec<&str> {
         self.columns.iter().map(|(c, _)| c.as_str()).collect()
+    }
+
+    pub fn has_timesketch_columns(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|(name, spec)| name == "datetime" && *spec == Placeholder::TimestampIso8601)
+            && ["timestamp_desc", "message"]
+                .iter()
+                .all(|required| self.columns.iter().any(|(name, _)| name == required))
     }
 }
 
@@ -283,10 +296,10 @@ fn profile_tags(profile: &Profile, meta: &RuleMeta) -> SplitTags {
     }
 }
 
-/// The cell of a rule-metadata placeholder (shared by detections and correlations). `None` for
-/// the event placeholders.
-fn rule_cell(placeholder: Placeholder, meta: &RuleMeta, tags: &SplitTags) -> Option<Cell> {
+/// Render placeholders that have the same value for detections and correlations.
+fn common_cell(placeholder: Placeholder, meta: &RuleMeta, tags: &SplitTags) -> Option<Cell> {
     Some(match placeholder {
+        Placeholder::Iwatobi => Cell::Text("iwatobi".to_string()),
         Placeholder::RuleTitle => text(&meta.title),
         Placeholder::Level => text(&meta.level.trim().to_ascii_lowercase()),
         Placeholder::MitreTactics => Cell::List(tags.tactics.clone()),
@@ -385,13 +398,14 @@ pub fn render_detection(
             Placeholder::Timestamp => {
                 time_utc.map_or(Cell::Null, |t| Cell::Text(format_timestamp(&t, opts.utc)))
             }
+            Placeholder::TimestampIso8601 => time_utc.map_or(Cell::Null, iso_utc_cell),
             Placeholder::Computer => opt_text(event.hostname.as_deref()),
             Placeholder::LogSource => text(&event.primary_logsource),
             Placeholder::Details => Cell::Map(field_map(&event.fields, event.timestamp_inferred)),
             Placeholder::RawLine => text(&event.raw),
             Placeholder::LineNumber => Cell::Number(i64::try_from(det.line).unwrap_or(i64::MAX)),
             Placeholder::LogFile => opt_text(Some(&det.file.display_name)),
-            other => rule_cell(*other, meta, &tags).unwrap_or(Cell::Null),
+            other => common_cell(*other, meta, &tags).unwrap_or(Cell::Null),
         })
         .collect();
     Row {
@@ -485,6 +499,7 @@ pub fn render_correlation(
         .iter()
         .map(|(_, placeholder)| match placeholder {
             Placeholder::Timestamp => Cell::Text(format_timestamp(&hit.timestamp, opts.utc)),
+            Placeholder::TimestampIso8601 => iso_utc_cell(hit.timestamp),
             Placeholder::Computer => opt_text(hit.hostname.as_deref()),
             Placeholder::LogSource => Cell::Text("correlation".to_string()),
             Placeholder::Details => Cell::Map(details.clone()),
@@ -492,7 +507,7 @@ pub fn render_correlation(
             // the line to the member list (`file:line` in Details).
             Placeholder::LogFile => member_files(members),
             Placeholder::RawLine | Placeholder::LineNumber => Cell::Null,
-            other => rule_cell(*other, meta, &tags).unwrap_or(Cell::Null),
+            other => common_cell(*other, meta, &tags).unwrap_or(Cell::Null),
         })
         .collect();
     Row {
@@ -527,6 +542,10 @@ pub fn format_timestamp(t: &DateTime<Utc>, utc: bool) -> String {
     } else {
         t.with_timezone(&Local).format(FORMAT).to_string()
     }
+}
+
+fn iso_utc_cell(time: DateTime<Utc>) -> Cell {
+    Cell::Text(time.to_rfc3339_opts(SecondsFormat::Micros, true))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -766,6 +785,10 @@ pub struct Writers {
     profile: Profile,
     stdout: Option<StdoutSink>,
     csv: Option<FileSink<csv::Writer<BufWriter<File>>>>,
+    timesketch_csv: bool,
+    pub timesketch_epoch_for_unknown_time: bool,
+    /// Timesketch CSV detections skipped or given a placeholder because their time is unknown.
+    timesketch_undated: usize,
     json: Option<FileSink<BufWriter<File>>>,
     jsonl: Option<FileSink<BufWriter<File>>>,
     /// `--sort`: the rows held back until `finish()`.
@@ -827,6 +850,7 @@ impl Writers {
                     let mut csv = csv::Writer::from_writer(buffered);
                     csv.write_record(writers.profile.column_names())
                         .map_err(|e| write_error(&path, &e))?;
+                    writers.timesketch_csv = writers.profile.has_timesketch_columns();
                     writers.csv = Some(FileSink {
                         path: path.clone(),
                         writer: csv,
@@ -853,6 +877,10 @@ impl Writers {
     /// Whether rows go to the terminal.
     pub fn writes_stdout(&self) -> bool {
         self.paths.is_empty()
+    }
+
+    pub fn timesketch_undated(&self) -> usize {
+        self.timesketch_undated
     }
 
     /// The profile rows must be rendered with.
@@ -882,12 +910,28 @@ impl Writers {
             }
         }
         if let Some(sink) = &mut self.csv {
-            let record: Vec<String> = row_texts(&self.profile, row)
-                .iter()
-                .map(|t| sanitize_csv_field(t))
-                .collect();
-            if let Err(e) = sink.writer.write_record(&record) {
-                failures.push(write_error(&sink.path, &e));
+            let undated = self.timesketch_csv && row.sort_key.0.is_none();
+            self.timesketch_undated += usize::from(undated);
+            if !undated || self.timesketch_epoch_for_unknown_time {
+                let record = self
+                    .profile
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, _))| {
+                        let cell = cell_at(row, i);
+                        match (undated, name.as_str(), cell) {
+                            (true, "datetime", _) => "1970-01-01T00:00:00.000000Z".to_string(),
+                            (true, "timestamp_desc", _) => "Not a time".to_string(),
+                            // Timesketch infers CSV types. Empty cells keep missing line numbers
+                            // from conflicting with numeric line numbers.
+                            (_, _, Cell::Null) if self.timesketch_csv => String::new(),
+                            _ => sanitize_csv_field(&cell_text(cell)),
+                        }
+                    });
+                if let Err(e) = sink.writer.write_record(record) {
+                    failures.push(write_error(&sink.path, &e));
+                }
             }
         }
         if let Some(sink) = &mut self.json {
@@ -1043,12 +1087,16 @@ mod tests {
     #[test]
     fn default_profiles_parse_with_their_columns_in_order() {
         let profiles = profiles();
-        assert_eq!(profiles.len(), 4);
-        let mut keys: Vec<&str> = profiles.keys().map(String::as_str).collect();
-        keys.sort_unstable();
         assert_eq!(
-            keys,
-            vec!["minimal", "standard", "super-verbose", "verbose"]
+            profiles.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "minimal",
+                "standard",
+                "super-verbose",
+                "timesketch-minimal",
+                "timesketch-verbose",
+                "verbose"
+            ]
         );
         assert_eq!(
             names(&profiles["standard"]),
@@ -1078,9 +1126,8 @@ mod tests {
         );
         assert_eq!(profiles["super-verbose"].columns.len(), 20);
         assert!(profiles["super-verbose"].uses(Placeholder::RawLine));
-        // Linux logs have no computer column: a syslog host name stays available as %Computer%
-        for profile in profiles.values() {
-            assert!(!profile.uses(Placeholder::Computer), "{}", profile.name);
+        for name in ["minimal", "standard", "super-verbose", "verbose"] {
+            assert!(!profiles[name].uses(Placeholder::Computer), "{name}");
         }
     }
 
@@ -1096,6 +1143,18 @@ mod tests {
                 ("Mike".to_string(), Placeholder::Level),
             ]
         );
+    }
+
+    #[test]
+    fn timesketch_csv_is_detected_by_columns() {
+        let mut profiles = profiles();
+        let mut profile = profiles.remove("timesketch-verbose").unwrap();
+        profile.name = "custom".to_string();
+        assert!(profile.has_timesketch_columns());
+
+        let mut profile = profiles.remove("verbose").unwrap();
+        profile.name = "timesketch-verbose".to_string();
+        assert!(!profile.has_timesketch_columns());
     }
 
     #[test]
